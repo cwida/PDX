@@ -111,3 +111,9 @@ PDX programs have three parameters:
 
 ## Output
 Output is written in a .csv format to the `/benchmarks/results/DEFAULT` directory. Each file contains entries detailing the experiment parameters, such as the dataset, algorithm, kNN, number of queries (`n_queries`), `ivf_nprobe`, and, more importantly, the average runtime per query in ms in the `avg` column. Each benchmarking script will create a file with a different name.
+
+## Regression Benchmarks
+
+The `regression` CI job guards every PR against performance regressions by measuring the performance of PDX in the PR and against the `main` commit it merges into. The run fails when the geomean of any component slows down by more than 10%.
+
+If a slowdown is intended, a maintainer can add the `perf-regression-accepted` label and re-run the job, which then passes with a warning. A PR that changes the API the benchmarks use needs the label too, since they then can't build against `main`.
