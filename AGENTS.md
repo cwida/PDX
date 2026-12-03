@@ -299,6 +299,15 @@ cmake . -DPDX_COMPILE_BENCHMARKS=ON && make benchmarks
 ```
 Add a benchmark with `pdx_add_benchmark(<Name> <source>)` in `benchmarks/CMakeLists.txt`; a test with `pdx_add_test(<name>.out <source>)` in `tests/CMakeLists.txt` (+ the `tests` custom target list).
 
+Regression CI (`benchmarks/regression/`): the required `regression` job builds the harness against the PR and its
+base on x86 (native, and AVX2 via `PDX_PORTABLE=ON`, as in the wheels) and ARM runners, and fails when a group's
+geomean (build, search, cursor_search, filtered_search, insert, bulk_insert, primitives) slows down by more than 10%;
+a maintainer accepts one with the `perf-regression-accepted` label and a re-run. Locally:
+`benchmarks/regression/run.sh <main-checkout>` (extra CMake flags via `REGRESSION_CMAKE_ARGS`). A new row goes in
+`MakeBenchmarks()` (`regression_benchmarks.cpp`): fixed work, and only API that `main` has (the harness is built
+against `main` too). Its data (`mxbai-1024-100k`, the last 1,000 rows are the queries) and ground truth
+(`make_ground_truth.py`) live on Hugging Face, pinned by commit in `ci.yml` and by `*.sha256`.
+
 Knobs: `-DPDX_MARCH` (default `native`, empty disables `-march`), `-DPDX_PORTABLE` (`-mavx2 -mfma` on x86_64 / plain `-O3` elsewhere, for wheels; also via the `PDX_PORTABLE` env var in `pip install .`), `-DPDX_SKIP_FFTW` (these three are forwarded to SuperKMeans' `SKMEANS_*`), `-DPDX_COMPILE_PYTHON` (bindings; defaults to ON only when PDX is the top-level project), and SuperKMeans' `-DSKMEANS_EXECUTOR` (`forkunion` default / `openmp` / `serial`) and `-DSKMEANS_GEMM` (`auto` default: Accelerate on macOS, Eigen elsewhere / `eigen` / `accelerate` / `blas`). See INSTALL.md.
 
 

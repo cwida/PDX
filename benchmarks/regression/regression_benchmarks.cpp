@@ -1,0 +1,469 @@
+#include "pdx/indexes/ivf_tree.hpp"
+#include "pdx/indexes/ivf_vanilla.hpp"
+#include "pdx/ivf_searcher.hpp"
+#include "pdx/pruners/adsampling.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+constexpr size_t D = 1024;
+constexpr size_t N_BASE = 90000;
+constexpr size_t N_INSERT = 9000;
+constexpr size_t N_QUERIES = 1000;
+constexpr size_t N_ROWS = N_BASE + N_INSERT + N_QUERIES;
+constexpr size_t K = 10;
+constexpr uint32_t N_PROBE = 32;
+constexpr uint32_t SEED = 42;
+constexpr uint32_t SAQ_BITS = 3;
+constexpr size_t BULK_INSERT_BATCH = 1000;
+constexpr size_t ROTATION_N = 100000;
+constexpr size_t ROTATION_TILE_ROWS = 1024;
+constexpr uint32_t MISSING = UINT32_MAX;
+
+constexpr const char* DATA_FILE = "mxbai_100k.bin";
+constexpr const char* GROUND_TRUTH_FILE = "ground-truth-90k-9k-1k.bin";
+constexpr char GROUND_TRUTH_MAGIC[4] = {'P', 'D', 'X', 'G'};
+constexpr uint32_t GROUND_TRUTH_VERSION = 1;
+constexpr const char* SELECTIVITY_LABELS[] = {"0.1%", "1%", "10%", "50%", "90%", "99%"};
+constexpr float SELECTIVITIES[] = {0.001f, 0.01f, 0.1f, 0.5f, 0.9f, 0.99f};
+
+constexpr const char* PRIMITIVES = "primitives";
+
+struct Result {
+    double seconds = 0.0;
+    double check = 0.0;
+};
+
+using Clock = std::chrono::steady_clock;
+using Index = std::unique_ptr<PDX::IPDXIndex>;
+using Results = std::vector<std::vector<PDX::KNNCandidate>>;
+
+double SecondsSince(const Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+void ReadExactly(std::ifstream& file, void* out, const size_t n_bytes, const std::string& path) {
+    file.read(static_cast<char*>(out), static_cast<std::streamsize>(n_bytes));
+    if (!file) {
+        throw std::runtime_error("Failed to read " + path);
+    }
+}
+
+template <typename T>
+T ReadValue(std::ifstream& file, const std::string& path) {
+    T value;
+    ReadExactly(file, &value, sizeof(T), path);
+    return value;
+}
+
+std::vector<float> LoadData(const std::string& data_dir) {
+    const std::string path = data_dir + "/" + DATA_FILE;
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto n_bytes = static_cast<std::streamsize>(N_ROWS * D * sizeof(float));
+    if (!file || file.tellg() != n_bytes) {
+        throw std::runtime_error(path + " is missing or is not 100,000 x 1024 float32");
+    }
+    std::vector<float> data(N_ROWS * D);
+    file.seekg(0);
+    ReadExactly(file, data.data(), data.size() * sizeof(float), path);
+    return data;
+}
+
+struct Filter {
+    std::vector<size_t> passing_row_ids;
+    std::vector<uint32_t> neighbors;
+};
+
+struct GroundTruth {
+    uint32_t k = 0;
+    std::vector<uint32_t> base;
+    std::vector<uint32_t> after_insert;
+    std::vector<Filter> filters;
+};
+
+GroundTruth LoadGroundTruth(const std::string& data_dir) {
+    const std::string path = data_dir + "/" + GROUND_TRUTH_FILE;
+    std::ifstream file(path, std::ios::binary);
+    char magic[4];
+    ReadExactly(file, magic, sizeof(magic), path);
+    const auto version = ReadValue<uint32_t>(file, path);
+    const auto n_base = ReadValue<uint32_t>(file, path);
+    const auto n_insert = ReadValue<uint32_t>(file, path);
+    const auto n_queries = ReadValue<uint32_t>(file, path);
+    GroundTruth ground_truth;
+    ground_truth.k = ReadValue<uint32_t>(file, path);
+    const auto n_selectivities = ReadValue<uint32_t>(file, path);
+    if (std::memcmp(magic, GROUND_TRUTH_MAGIC, sizeof(magic)) != 0 ||
+        version != GROUND_TRUTH_VERSION || n_base != N_BASE || n_insert != N_INSERT ||
+        n_queries != N_QUERIES || ground_truth.k < K ||
+        n_selectivities != std::size(SELECTIVITIES)) {
+        throw std::runtime_error(path + " does not match this harness");
+    }
+    const size_t n_neighbors = N_QUERIES * ground_truth.k;
+    ground_truth.base.resize(n_neighbors);
+    ground_truth.after_insert.resize(n_neighbors);
+    ReadExactly(file, ground_truth.base.data(), n_neighbors * sizeof(uint32_t), path);
+    ReadExactly(file, ground_truth.after_insert.data(), n_neighbors * sizeof(uint32_t), path);
+    for (const float expected_selectivity : SELECTIVITIES) {
+        const auto selectivity = ReadValue<float>(file, path);
+        const auto n_passing = ReadValue<uint32_t>(file, path);
+        if (selectivity != expected_selectivity) {
+            throw std::runtime_error(path + " has an unexpected selectivity");
+        }
+        std::vector<uint32_t> passing(n_passing);
+        ReadExactly(file, passing.data(), n_passing * sizeof(uint32_t), path);
+        Filter filter;
+        filter.passing_row_ids.assign(passing.begin(), passing.end());
+        filter.neighbors.resize(n_neighbors);
+        ReadExactly(file, filter.neighbors.data(), n_neighbors * sizeof(uint32_t), path);
+        ground_truth.filters.push_back(std::move(filter));
+    }
+    return ground_truth;
+}
+
+double Recall(const Results& results, const std::vector<uint32_t>& neighbors, const uint32_t k) {
+    size_t n_found = 0;
+    size_t n_expected = 0;
+    for (size_t q = 0; q < N_QUERIES; ++q) {
+        std::unordered_set<uint32_t> expected;
+        for (size_t i = 0; i < K && neighbors[q * k + i] != MISSING; ++i) {
+            expected.insert(neighbors[q * k + i]);
+        }
+        n_expected += expected.size();
+        for (const PDX::KNNCandidate& candidate : results[q]) {
+            n_found += expected.count(candidate.index);
+        }
+    }
+    return static_cast<double>(n_found) / static_cast<double>(n_expected);
+}
+
+struct Context {
+    std::string data_dir;
+    std::filesystem::path prepared_dir;
+    size_t n_threads = 0;
+};
+
+struct IndexType {
+    const char* name;
+    Index (*make)(const PDX::PDXIndexConfig& config);
+};
+
+const IndexType INDEX_TYPES[] = {
+    {"ivf_f32",
+     [](const PDX::PDXIndexConfig& config) -> Index {
+         return std::make_unique<PDX::PDXIndexF32>(config);
+     }},
+    {"ivf_u8",
+     [](const PDX::PDXIndexConfig& config) -> Index {
+         return std::make_unique<PDX::PDXIndexU8>(config);
+     }},
+    {"ivf_saq3",
+     [](const PDX::PDXIndexConfig& config) -> Index {
+         return std::make_unique<PDX::PDXIndexSAQ>(config);
+     }},
+    {"tree_f32",
+     [](const PDX::PDXIndexConfig& config) -> Index {
+         return std::make_unique<PDX::PDXTreeIndexF32>(config);
+     }},
+    {"tree_u8",
+     [](const PDX::PDXIndexConfig& config) -> Index {
+         return std::make_unique<PDX::PDXTreeIndexU8>(config);
+     }},
+};
+
+PDX::PDXIndexConfig MakeConfig(const size_t n_threads) {
+    PDX::PDXIndexConfig config;
+    config.num_dimensions = static_cast<uint32_t>(D);
+    config.seed = SEED;
+    config.sampling_fraction = 1.0f;
+    config.saq_bits_per_dimension = SAQ_BITS;
+    config.n_threads = static_cast<uint32_t>(n_threads);
+    return config;
+}
+
+std::filesystem::path PreparedPath(const Context& context, const IndexType& type) {
+    return context.prepared_dir / (std::string(type.name) + ".pdx");
+}
+
+const float* Query(const std::vector<float>& data, const size_t q) {
+    return data.data() + (N_BASE + N_INSERT + q) * D;
+}
+
+Results SearchAll(const PDX::IPDXIndex& index, const std::vector<float>& data) {
+    Results results(N_QUERIES);
+    for (size_t q = 0; q < N_QUERIES; ++q) {
+        results[q] = index.Search(Query(data, q), K);
+    }
+    return results;
+}
+
+struct LoadedIndex {
+    Index index;
+    std::unique_ptr<PDX::ParallelExecutor> executor;
+};
+
+LoadedIndex LoadPrepared(const Context& context, const IndexType& type) {
+    LoadedIndex loaded{PDX::LoadPDXIndex(PreparedPath(context, type).string()), nullptr};
+    loaded.executor = skmeans::MakeDefaultExecutor(context.n_threads);
+    loaded.index->SetExecutor(loaded.executor.get());
+    loaded.index->SetNProbe(N_PROBE);
+    return loaded;
+}
+
+// ── Benchmarks ──
+
+Result Build(const Context& context, const IndexType& type) {
+    const std::vector<float> data = LoadData(context.data_dir);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir);
+    Index index = type.make(MakeConfig(context.n_threads));
+    const auto start = Clock::now();
+    index->BuildIndex(data.data(), N_BASE);
+    const double seconds = SecondsSince(start);
+    index->SetNProbe(N_PROBE);
+    return {seconds, Recall(SearchAll(*index, data), ground_truth.base, ground_truth.k)};
+}
+
+Result Search(const Context& context, const IndexType& type) {
+    const std::vector<float> data = LoadData(context.data_dir);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir);
+    const LoadedIndex loaded = LoadPrepared(context, type);
+    const auto start = Clock::now();
+    const Results results = SearchAll(*loaded.index, data);
+    const double seconds = SecondsSince(start);
+    return {seconds, Recall(results, ground_truth.base, ground_truth.k)};
+}
+
+Result CursorSearch(const Context& context, const IndexType& type) {
+    const std::vector<float> data = LoadData(context.data_dir);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir);
+    const LoadedIndex loaded = LoadPrepared(context, type);
+    Results results(N_QUERIES);
+    const auto start = Clock::now();
+    for (size_t q = 0; q < N_QUERIES; ++q) {
+        PDX::TopKHeap heap;
+        const auto cursor = loaded.index->BeginIterativeSearch(Query(data, q), K, heap, nullptr);
+        cursor->Next(N_PROBE);
+        results[q] = PDX::BuildResultSetFromHeap(K, heap.heap);
+    }
+    const double seconds = SecondsSince(start);
+    return {seconds, Recall(results, ground_truth.base, ground_truth.k)};
+}
+
+Result FilteredSearch(const Context& context, const IndexType& type, const size_t filter_index) {
+    const std::vector<float> data = LoadData(context.data_dir);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir);
+    const Filter& filter = ground_truth.filters[filter_index];
+    const LoadedIndex loaded = LoadPrepared(context, type);
+    Results results(N_QUERIES);
+    const auto start = Clock::now();
+    for (size_t q = 0; q < N_QUERIES; ++q) {
+        results[q] = loaded.index->FilteredSearch(Query(data, q), K, filter.passing_row_ids);
+    }
+    const double seconds = SecondsSince(start);
+    return {seconds, Recall(results, filter.neighbors, ground_truth.k)};
+}
+
+Result Insert(const Context& context, const IndexType& type) {
+    const std::vector<float> data = LoadData(context.data_dir);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir);
+    const LoadedIndex loaded = LoadPrepared(context, type);
+    const auto start = Clock::now();
+    for (size_t row = N_BASE; row < N_BASE + N_INSERT; ++row) {
+        loaded.index->Append(row, data.data() + row * D);
+    }
+    const double seconds = SecondsSince(start);
+    return {
+        seconds, Recall(SearchAll(*loaded.index, data), ground_truth.after_insert, ground_truth.k)
+    };
+}
+
+Result BulkInsert(const Context& context, const IndexType& type) {
+    const std::vector<float> data = LoadData(context.data_dir);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir);
+    const LoadedIndex loaded = LoadPrepared(context, type);
+    std::vector<size_t> row_ids(N_INSERT);
+    for (size_t i = 0; i < N_INSERT; ++i) {
+        row_ids[i] = N_BASE + i;
+    }
+    const auto start = Clock::now();
+    for (size_t begin = 0; begin < N_INSERT; begin += BULK_INSERT_BATCH) {
+        const size_t n_rows = std::min(BULK_INSERT_BATCH, N_INSERT - begin);
+        loaded.index->BulkAppend(
+            row_ids.data() + begin, data.data() + (N_BASE + begin) * D, n_rows
+        );
+    }
+    const double seconds = SecondsSince(start);
+    return {
+        seconds, Recall(SearchAll(*loaded.index, data), ground_truth.after_insert, ground_truth.k)
+    };
+}
+
+Result Rotation(const Context& context, const size_t d, const size_t n_repeats) {
+    std::mt19937 rng(SEED);
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    std::vector<float> tile(ROTATION_TILE_ROWS * d);
+    for (float& value : tile) {
+        value = distribution(rng);
+    }
+    std::vector<float> vectors(ROTATION_N * d);
+    for (size_t row = 0; row < ROTATION_N; row += ROTATION_TILE_ROWS) {
+        const size_t n_rows = std::min(ROTATION_TILE_ROWS, ROTATION_N - row);
+        std::copy_n(tile.data(), n_rows * d, vectors.data() + row * d);
+    }
+    std::vector<float> rotated(ROTATION_N * d);
+    const auto executor = skmeans::MakeDefaultExecutor(context.n_threads);
+    const PDX::ADSamplingPruner pruner(static_cast<uint32_t>(d), static_cast<int32_t>(SEED));
+    const auto start = Clock::now();
+    for (size_t i = 0; i < n_repeats; ++i) {
+        pruner.PreprocessEmbeddings(vectors.data(), rotated.data(), ROTATION_N, executor.get());
+    }
+    const double seconds = SecondsSince(start);
+    double norm_sq = 0.0;
+    for (const float value : rotated) {
+        norm_sq += static_cast<double>(value) * value;
+    }
+    return {seconds, norm_sq};
+}
+
+struct Benchmark {
+    std::string name;
+    std::string group;
+    std::function<Result(const Context&)> run;
+};
+
+std::vector<Benchmark> MakeBenchmarks() {
+    std::vector<Benchmark> benchmarks;
+    for (const IndexType& type : INDEX_TYPES) {
+        const std::string name = type.name;
+        benchmarks.push_back({"build/" + name, "build", [&type](const Context& context) {
+                                  return Build(context, type);
+                              }});
+        benchmarks.push_back({"search/" + name, "search", [&type](const Context& context) {
+                                  return Search(context, type);
+                              }});
+        benchmarks.push_back(
+            {"cursor_search/" + name,
+             "cursor_search",
+             [&type](const Context& context) { return CursorSearch(context, type); }}
+        );
+        for (size_t i = 0; i < std::size(SELECTIVITIES); ++i) {
+            benchmarks.push_back(
+                {"filtered_search/" + name + "/" + SELECTIVITY_LABELS[i],
+                 "filtered_search",
+                 [&type, i](const Context& context) { return FilteredSearch(context, type, i); }}
+            );
+        }
+        benchmarks.push_back({"insert/" + name, "insert", [&type](const Context& context) {
+                                  return Insert(context, type);
+                              }});
+        benchmarks.push_back(
+            {"bulk_insert/" + name,
+             "bulk_insert",
+             [&type](const Context& context) { return BulkInsert(context, type); }}
+        );
+    }
+    const std::pair<size_t, size_t> rotations[] = {
+        {64, 128},
+        {96, 64},
+        {128, 32},
+        {256, 8},
+        {512, 2},
+        {600, 2},
+        {768, 1},
+        {1024, 1},
+        {1536, 1},
+        {2048, 1},
+    };
+    for (const auto& [d, n_repeats] : rotations) {
+        benchmarks.push_back(
+            {"rotation/d" + std::to_string(d),
+             PRIMITIVES,
+             [d = d, n_repeats = n_repeats](const Context& context) {
+                 return Rotation(context, d, n_repeats);
+             }}
+        );
+    }
+    return benchmarks;
+}
+
+void Prepare(const Context& context) {
+    const std::vector<float> data = LoadData(context.data_dir);
+    std::filesystem::create_directories(context.prepared_dir);
+    for (const IndexType& type : INDEX_TYPES) {
+        Index index = type.make(MakeConfig(context.n_threads));
+        index->BuildIndex(data.data(), N_BASE);
+        index->Save(PreparedPath(context, type).string());
+    }
+}
+
+void PrintUsage(const char* program_name) {
+    std::cerr << "Usage:\n"
+              << "  " << program_name << " list\n"
+              << "  " << program_name << " prepare <data_dir> [n_threads=0 (all)]\n"
+              << "  " << program_name << " run <benchmark> <data_dir> [n_threads=0 (all)]\n";
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    const std::string command = argc > 1 ? argv[1] : "";
+    Context context;
+    context.prepared_dir = std::filesystem::path(argv[0]).parent_path() / "prepared";
+    try {
+        const std::vector<Benchmark> benchmarks = MakeBenchmarks();
+        if (command == "list" && argc == 2) {
+            for (const Benchmark& benchmark : benchmarks) {
+                std::cout << benchmark.name << " " << benchmark.group << "\n";
+            }
+            return 0;
+        }
+        if (command == "prepare" && (argc == 3 || argc == 4)) {
+            context.data_dir = argv[2];
+            context.n_threads = argc == 4 ? std::strtoull(argv[3], nullptr, 10) : 0;
+            Prepare(context);
+            return 0;
+        }
+        if (command == "run" && (argc == 4 || argc == 5)) {
+            const auto benchmark =
+                std::find_if(benchmarks.begin(), benchmarks.end(), [&](const Benchmark& b) {
+                    return b.name == argv[2];
+                });
+            if (benchmark == benchmarks.end()) {
+                std::cerr << "Unknown benchmark " << argv[2] << "\n";
+                return 2;
+            }
+            context.data_dir = argv[3];
+            context.n_threads = argc == 5 ? std::strtoull(argv[4], nullptr, 10) : 0;
+            const Result result = benchmark->run(context);
+            std::printf(
+                "{\"name\":\"%s\",\"seconds\":%.6f,\"check\":%.10g}\n",
+                benchmark->name.c_str(),
+                result.seconds,
+                result.check
+            );
+            return 0;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
+    PrintUsage(argv[0]);
+    return 2;
+}

@@ -235,6 +235,88 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build_tsan --output-on-failure
 
+  regression:
+    name: regression (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-native
+            os: ubuntu-24.04
+          - name: x86-avx2
+            os: ubuntu-24.04
+            cmake-args: -DPDX_PORTABLE=ON
+          - name: arm-native
+            os: ubuntu-24.04-arm
+    env:
+      CC: clang-18
+      CXX: clang++-18
+      CMAKE_GENERATOR: Ninja
+      REGRESSION_CMAKE_ARGS: ${{ matrix.cmake-args }}
+      DATA_URL: https://huggingface.co/datasets/lkuffo/mxbai-1024-100k/resolve/26d27c951218fd767f98806c8798c773bc28a9bf
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pr
+          fetch-depth: 2
+
+      - name: Restore data and ground truth
+        id: data-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build-regression/data/mxbai_100k.bin
+            build-regression/data/ground-truth-90k-9k-1k.bin
+          key: regression-data-${{ hashFiles('pr/benchmarks/regression/*.sha256') }}
+
+      - name: Download data and ground truth
+        if: steps.data-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build-regression/data
+          cd build-regression/data
+          curl -L --fail --retry 3 -o mxbai_100k.bin "$DATA_URL/mxbai-1024-100k.bin"
+          curl -L --fail --retry 3 -o ground-truth-90k-9k-1k.bin "$DATA_URL/ground-truth-90k-9k-1k.bin"
+          sha256sum -c "$GITHUB_WORKSPACE"/pr/benchmarks/regression/*.sha256
+
+      - name: Check out the base
+        if: github.event_name == 'pull_request'
+        run: git -C pr worktree add --detach ../base HEAD^1
+
+      - name: Install dependencies
+        if: github.event_name == 'pull_request'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 cmake ninja-build
+
+      - name: Check the override label
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          labels=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels" --jq '.[].name')
+          if grep -qx perf-regression-accepted <<< "$labels"; then
+            echo "REGRESSION_ARGS=--no-fail" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run regression benchmarks
+        if: github.event_name == 'pull_request'
+        run: |
+          pr/benchmarks/regression/run.sh base \
+            --summary "$GITHUB_STEP_SUMMARY" --json build-regression/results.json $REGRESSION_ARGS
+
+      - name: Upload results
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-${{ matrix.name }}
+          path: build-regression/results.json
+          if-no-files-found: ignore
+
   ci-pass:
     runs-on: ubuntu-latest
     if: always()
@@ -248,6 +330,7 @@ jobs:
       - python
       - sanitizers-asan-ubsan
       - sanitizers-tsan
+      - regression
     steps:
       - name: Check all jobs passed
         run: |
