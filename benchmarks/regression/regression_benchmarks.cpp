@@ -31,7 +31,6 @@ constexpr size_t N_ROWS = N_BASE + N_INSERT + N_QUERIES;
 constexpr size_t K = 10;
 constexpr uint32_t N_PROBE = 32;
 constexpr uint32_t SEED = 42;
-constexpr uint32_t SAQ_BITS = 3;
 constexpr size_t BULK_INSERT_BATCH = 1000;
 constexpr size_t ROTATION_N = 100000;
 constexpr size_t ROTATION_TILE_ROWS = 1024;
@@ -162,28 +161,31 @@ struct Context {
 
 struct IndexType {
     const char* name;
-    Index (*make)(const PDX::PDXIndexConfig& config);
+    Index (*make)(PDX::PDXIndexConfig config);
 };
 
 const IndexType INDEX_TYPES[] = {
     {"ivf_f32",
-     [](const PDX::PDXIndexConfig& config) -> Index {
-         return std::make_unique<PDX::PDXIndexF32>(config);
-     }},
+     [](PDX::PDXIndexConfig config) -> Index { return std::make_unique<PDX::PDXIndexF32>(config); }
+    },
     {"ivf_u8",
-     [](const PDX::PDXIndexConfig& config) -> Index {
-         return std::make_unique<PDX::PDXIndexU8>(config);
-     }},
+     [](PDX::PDXIndexConfig config) -> Index { return std::make_unique<PDX::PDXIndexU8>(config); }},
     {"ivf_saq3",
-     [](const PDX::PDXIndexConfig& config) -> Index {
+     [](PDX::PDXIndexConfig config) -> Index {
+         config.saq_bits_per_dimension = 3;
+         return std::make_unique<PDX::PDXIndexSAQ>(config);
+     }},
+    {"ivf_saq4",
+     [](PDX::PDXIndexConfig config) -> Index {
+         config.saq_bits_per_dimension = 4;
          return std::make_unique<PDX::PDXIndexSAQ>(config);
      }},
     {"tree_f32",
-     [](const PDX::PDXIndexConfig& config) -> Index {
+     [](PDX::PDXIndexConfig config) -> Index {
          return std::make_unique<PDX::PDXTreeIndexF32>(config);
      }},
     {"tree_u8",
-     [](const PDX::PDXIndexConfig& config) -> Index {
+     [](PDX::PDXIndexConfig config) -> Index {
          return std::make_unique<PDX::PDXTreeIndexU8>(config);
      }},
 };
@@ -193,7 +195,6 @@ PDX::PDXIndexConfig MakeConfig(const size_t n_threads) {
     config.num_dimensions = static_cast<uint32_t>(D);
     config.seed = SEED;
     config.sampling_fraction = 1.0f;
-    config.saq_bits_per_dimension = SAQ_BITS;
     config.n_threads = static_cast<uint32_t>(n_threads);
     return config;
 }
