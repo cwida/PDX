@@ -48,4 +48,3 @@ cmake.args = [
 
 [tool.scikit-build.cmake.define]
 PDX_PORTABLE = {env = "PDX_PORTABLE", default = "OFF"}
-PDX_SKIP_FFTW = {env = "PDX_SKIP_FFTW", default = "OFF"}

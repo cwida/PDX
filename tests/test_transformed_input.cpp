@@ -1,5 +1,3 @@
-#undef HAS_FFTW
-
 #include <gtest/gtest.h>
 #include <memory>
 #include <numeric>
@@ -301,7 +299,8 @@ TEST(InMemorySize, SharedPrunerIsNotCounted) {
     shared.BuildIndex(transformed.get(), TestUtils::N_TRAIN);
 
     EXPECT_GE(
-        owned.GetInMemorySizeInBytes() - shared.GetInMemorySizeInBytes(), D * D * sizeof(float)
+        owned.GetInMemorySizeInBytes() - shared.GetInMemorySizeInBytes(),
+        pruner.GetInMemorySizeInBytes()
     );
 }
 

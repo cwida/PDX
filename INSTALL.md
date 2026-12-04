@@ -42,8 +42,7 @@ make -j$(nproc) tests benchmarks
 ### Compilation knobs
 All of these are CMake cache variables (`cmake . -D<KNOB>=<value>`). For `pip install .`, pass them with `-C cmake.args="-D<KNOB>=<value>"`.
 - `-DPDX_MARCH`: `-march` value to use during PDX compilation (default=`native`). An empty string disables `-march`.
-- `-DPDX_PORTABLE`: `ON` replaces `-march` with portable SIMD flags (`-mavx2 -mfma` on x86_64, plain `-O3` elsewhere). Meant for wheel builds; also settable through the `PDX_PORTABLE` environment variable during `pip install .`.
-- `-DPDX_SKIP_FFTW`: `ON` skips the optional FFTW dependency entirely (also settable through the `PDX_SKIP_FFTW` environment variable during `pip install .`).
+- `-DPDX_PORTABLE`: `ON` replaces `-march` with portable SIMD flags (`-mavx2 -mfma -mf16c` on x86_64, plain `-O3` elsewhere). Meant for wheel builds; also settable through the `PDX_PORTABLE` environment variable during `pip install .`.
 - `-DSKMEANS_EXECUTOR`: the thread pool behind the parallel loops: `forkunion` (default), `openmp` or `serial`. You can also pass your own pool through `PDXIndexConfig::executor`.
 - `-DSKMEANS_GEMM`: the matrix multiplication backend: `auto` (default: Apple Accelerate on macOS, Eigen elsewhere), `eigen`, `accelerate` or `blas` (see [Using an external BLAS](#using-an-external-blas-optional)).
 - `-DPDX_COMPILE_TESTS` / `-DPDX_COMPILE_BENCHMARKS`: compile the C++ tests (`make tests`, run with `ctest`) and benchmarks (`make benchmarks`). Both default to `OFF`.
@@ -54,7 +53,6 @@ All of these are CMake cache variables (`cmake . -D<KNOB>=<value>`). For `pip in
 * [Installing CMake](#installing-cmake)
 * [Using an external BLAS (optional)](#using-an-external-blas-optional)
 * [Using OpenMP (optional)](#using-openmp-optional)
-* [Installing FFTW (optional)](#installing-fftw-optional)
 * [Troubleshooting](#troubleshooting)
 
 ## Installing Clang
@@ -125,19 +123,6 @@ sudo apt-get install libomp-dev
 ### MacOS
 ```sh 
 brew install libomp
-```
-
-## Installing FFTW (optional)
-[FFTW](https://www.fftw.org/fftw3_doc/Installation-on-Unix.html) will give you better performance in very high-dimensional datasets (d > 1024). 
-
-```sh
-wget https://www.fftw.org/fftw-3.3.10.tar.gz
-tar -xvzf fftw-3.3.10.tar.gz
-cd fftw-3.3.10
-./configure --enable-float --enable-shared
-sudo make -j$(nproc)
-sudo make install
-ldconfig
 ```
 
 ## Troubleshooting

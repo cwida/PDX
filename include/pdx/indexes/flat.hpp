@@ -289,7 +289,7 @@ class FlatIndex : public IPDXIndex {
     void Save(const std::string& path) override {
         std::ofstream out(path, std::ios::binary);
         WriteValue(out, static_cast<uint8_t>(PDXIndexType::PDX_FLAT));
-        WriteRotationMatrix(out, *pruner);
+        WriteRotation(out, *pruner);
         index.Save(out);
     }
 
@@ -300,14 +300,11 @@ class FlatIndex : public IPDXIndex {
 
         // Index type flag
         ReadValue<uint8_t>(reader);
-        const auto matrix = ReadRotationMatrix(reader, GetAllocator());
+        owned_pruner = ReadRotation(reader, GetAllocator());
         index.Load(reader);
         config.num_dimensions = index.num_dimensions;
         config.normalize = index.is_normalized;
 
-        owned_pruner = std::make_unique<ADSamplingPruner>(
-            index.num_dimensions, matrix.values.get(), matrix.rows, &GetAllocator()
-        );
         pruner = owned_pruner.get();
         searcher = std::make_unique<FlatSearcher>(index, *pruner);
         BuildRowIdClusterMapping();
@@ -377,9 +374,7 @@ class FlatIndex : public IPDXIndex {
         size_t size = sizeof(*this);
         size += index.GetInMemorySizeInBytes() - sizeof(index);
         if (owned_pruner) {
-            size += sizeof(*owned_pruner);
-            const auto& m = owned_pruner->GetMatrix();
-            size += static_cast<size_t>(m.rows()) * m.cols() * sizeof(float);
+            size += owned_pruner->GetInMemorySizeInBytes();
         }
         if (searcher) {
             size += sizeof(*searcher);
