@@ -84,8 +84,9 @@ Serialization / benchmark ids follow `PDXIndexType` in `common.hpp` (`pdx_f32`, 
 `pdx_saq3`/`pdx_saq4` give `PDX_SAQ` (5) with the config's bits; `PDX_FLAT` is serialization only). `IVF<SAQ>` saves its
 `SAQModel`, per-chunk ε and `num_embeddings_at_calibration` right after the header in all four blocks (`Save`/`Load`, `SaveResidentData`/
 `LoadResidentData`); T stays with the pruner, written dense.
-- File: `Save(path)` / `LoadPDXIndex(path)` write and read the type byte, the rotation matrix (`WriteRotationMatrix` /
-  `ReadRotationMatrix`) and the payload, but no `PDXIndexConfig`: a restored index has the default config (e.g. no
+- File: `Save(path)` / `LoadPDXIndex(path)` write and read the type byte, the rotation (`WriteRotation` /
+  `ReadRotation`: its `RotationKind` byte, d, then the d × d matrix or the FHT rotator's packed signs) and the
+  payload, but no `PDXIndexConfig`: a restored index has the default config (e.g. no
   `max_cluster_size`, no cluster sketches) but its centroid quantization.
 - The type byte (file and stream, `MakeIndexTypeByte`) holds the `PDXIndexType` in its low nibble and the
   `CentroidQuantization` in its high one (F32 = 0, so F32 indexes keep the bytes they had; Flat always writes 0). The
@@ -156,7 +157,11 @@ Every index implements `Append(row_id, embedding)` / `Delete(row_id)` `PDXTreeIn
 - **ReassignEmbeddings** (also used by `SplitCluster` for the "rest" group) always runs with merges disabled: it snapshots the nearest-centroid assignments before its loop, and a merge inside the loop would swap-and-pop cluster ids from under it (see the TODO at its definition for the root fix). Clusters drained by `StealNeighborEmbeddings` therefore merge only when a later Append/Delete touches them.
 - **Invariants**: `ReserveClusterSlotIfNeeded()` before holding a `cluster_t&` (splits `push_back`); every structural change, a cluster re-layout included, ends with `ComputeClusterOffsets()` (the searcher sizes its buffers from `max_cluster_capacity` on each query); single writer thread.
 - **Row id mapping**: `RowIdClusterMapping` (`ivf_utils.hpp`) is a dense vector indexed by row id holding `(cluster, index_in_cluster)`, `DELETED_MARKER` (`common.hpp`) for absent/deleted ids; exposed as `IPDXIndex::GetRowIdMapping`. Row ids are expected dense (PDX assigns them by position); the vector grows to the largest appended id, counted from `PDXIndexConfig::base_row_id` (for an index that holds one row-id range of a larger table). `Delete` returns whether the id was in the index (an absent id is a no-op), `Contains` whether it is; `Append` of a live id throws. `GetNumEmbeddings()` is the live row count (`total_num_embeddings`; Flat's `num_embeddings`), also on a paged index.
-- **Transformed input**: `PDXIndexConfig::is_data_transformed` makes `BuildIndex`/`Append` take embeddings that are already normalized and rotated. Pair it with the `(config, ADSamplingPruner&)` constructors of `PDXIndex`/`PDXTreeIndex`/`FlatIndex` to share one rotation matrix across indexes; cursors take `is_query_transformed` for the matching query.
+- **Transformed input**: `PDXIndexConfig::is_data_transformed` makes `BuildIndex`/`Append` take embeddings that are already normalized and rotated. Pair it with the `(config, ADSamplingPruner&)` constructors of `PDXIndex`/`PDXTreeIndex`/`FlatIndex` to share one rotation across indexes; cursors take `is_query_transformed` for the matching query.
+- **Rotation** (`ADSamplingPruner`): SuperKMeans' `FhtBlockRotator` (O(d log d), no matrix) when
+  `skmeans::UsesFhtRotation(d)` (d a multiple of 32 from 128, from 384 on Apple), else a dense QR matrix (out = X·M).
+  The `(d, matrix, d)` constructor (SAQ's T, DuckIR) is always dense; `(d, packed_signs)` rebuilds a saved FHT one.
+  `GetRotationKind()` says which; a loader never re-derives it from d (the threshold depends on the platform).
 - Knobs: `indexes/cluster.hpp` (`CAPACITY_THRESHOLD`, `MIN_CAPACITY_THRESHOLD`, `DEFAULT_MAX_CAPACITY_LOWER_BOUND = 256`, so without a size limit small clusters need 256 slots before they split). Split knobs: `common.hpp` (`SPLIT_MAX_NEIGHBOR_CLUSTERS`, `SPLIT_KMEANS_ITERS`, `SPLIT_CASCADE_MAX_DEPTH`, `MAX_CLUSTER_SIZE_LOWER_BOUND`).
 
 ## SAQ index (`PDXIndex<SAQ>`, alias `PDXIndexSAQ`)
@@ -287,7 +292,7 @@ New feature ⇒ ship a unit test with it (C++ in `tests/`, Python in `python/tes
 
 ## Build & run (beyond the gate)
 
-Header-only, no submodules; consumers link the `PDX` INTERFACE target (alias `PDX::PDX`), which carries `include/` and links `superkmeans::superkmeans`. SuperKMeans comes from FetchContent, pinned by `GIT_TAG` in `CMakeLists.txt` (`-DFETCHCONTENT_SOURCE_DIR_SUPERKMEANS=<checkout>` builds against a local one); its target brings Eigen, FFTW (optional), the executor and GEMM backends, compile definitions and the `-march`/MSVC/Emscripten flags. Benchmark binaries have **no** `.out` suffix.
+Header-only, no submodules; consumers link the `PDX` INTERFACE target (alias `PDX::PDX`), which carries `include/` and links `superkmeans::superkmeans`. SuperKMeans comes from FetchContent, pinned by `GIT_TAG` in `CMakeLists.txt` (`-DFETCHCONTENT_SOURCE_DIR_SUPERKMEANS=<checkout>` builds against a local one); its target brings Eigen, the executor and GEMM backends, compile definitions and the `-march`/MSVC/Emscripten flags. Benchmark binaries have **no** `.out` suffix.
 ```bash
 cmake . -DPDX_COMPILE_BENCHMARKS=ON && make benchmarks
 # Index building + search (index_type defaults to pdx_f32; nprobe 0/omitted sweeps a preset list)
@@ -308,7 +313,7 @@ a maintainer accepts one with the `perf-regression-accepted` label and a re-run.
 against `main` too). Its data (`mxbai-1024-100k`, the last 1,000 rows are the queries) and ground truth
 (`make_ground_truth.py`) live on Hugging Face, pinned by commit in `ci.yml` and by `*.sha256`.
 
-Knobs: `-DPDX_MARCH` (default `native`, empty disables `-march`), `-DPDX_PORTABLE` (`-mavx2 -mfma` on x86_64 / plain `-O3` elsewhere, for wheels; also via the `PDX_PORTABLE` env var in `pip install .`), `-DPDX_SKIP_FFTW` (these three are forwarded to SuperKMeans' `SKMEANS_*`), `-DPDX_COMPILE_PYTHON` (bindings; defaults to ON only when PDX is the top-level project), and SuperKMeans' `-DSKMEANS_EXECUTOR` (`forkunion` default / `openmp` / `serial`) and `-DSKMEANS_GEMM` (`auto` default: Accelerate on macOS, Eigen elsewhere / `eigen` / `accelerate` / `blas`). See INSTALL.md.
+Knobs: `-DPDX_MARCH` (default `native`, empty disables `-march`), `-DPDX_PORTABLE` (`-mavx2 -mfma -mf16c` on x86_64 / plain `-O3` elsewhere, for wheels; also via the `PDX_PORTABLE` env var in `pip install .`) (these two are forwarded to SuperKMeans' `SKMEANS_*`), `-DPDX_COMPILE_PYTHON` (bindings; defaults to ON only when PDX is the top-level project), and SuperKMeans' `-DSKMEANS_EXECUTOR` (`forkunion` default / `openmp` / `serial`) and `-DSKMEANS_GEMM` (`auto` default: Accelerate on macOS, Eigen elsewhere / `eigen` / `accelerate` / `blas`). See INSTALL.md.
 
 
 ## Code style
@@ -372,7 +377,7 @@ can claim it on CPUs that lack it), else a widening `vmlal_s16`),
   `ScalarQuantizer(d, &executor)`, `ADSamplingPruner::PreprocessEmbeddings(..., &executor)` (pruners are
   shared across indexes, so they never hold an index's executor) and `BatchComputer` calls (scratch of
   `ScratchSize(executor)` floats). `ComputeKMeans` with k=2 (the splits) runs `skmeans::TwoMeans` on the index's executor. A
-  `ParallelFor` body must not call `ParallelFor`; FFTW plans only on the calling thread.
+  `ParallelFor` body must not call `ParallelFor`.
 - **Memory allocator.** Large buffers come from SuperKMeans' `MemoryAllocator` (aliased in
   `common.hpp`), borrowed: it must outlive the index; unbound means the `VanillaAllocator`.
   `IPDXIndex` is a `skmeans::AllocatorHolder` bound to `PDXIndexConfig::allocator` (not serialized),
@@ -381,13 +386,14 @@ can claim it on CPUs that lack it), else a widening `vmlal_s16`),
   hands the allocator to its owned pruner, to `IVFUtils(executor, &allocator)` (which passes it to
   SuperKMeans' k-means) and to new clusters; each `Cluster` keeps it for `Grow`.
   `LoadPDXIndex`/`LoadPDXIndexFromStream` take it as a parameter, since loading allocates the clusters.
-  Routed: cluster `data`/`indices`/`sketches`, the pruner's rotation (an `AllocatedBuffer` behind an `Eigen::Map`),
+  Routed: cluster `data`/`indices`/`sketches`, the pruner's dense rotation (an `AllocatedBuffer` behind an `Eigen::Map`),
   the centroids (`Centroids`: the encoded centroids and their squared norms) and their decode scratch,
   `NormalizeAndRotate`, the population gathers, split/merge/reassign scratch
   (the split's A/B embeddings and ids, sized up front by `CountRowsToSteal`), `BulkAppend`'s row-id
-  arrays, `ReadRotationMatrix`, `FlatIndex::GetEmbeddings`, the filters (`PredicateEvaluator`: a byte
+  arrays, `ReadRotation`'s dense matrix, `FlatIndex::GetEmbeddings`, the filters (`PredicateEvaluator`: a byte
   per slot of the index, built per filtered search or shared). On the heap: the k-means centroids
-  (SuperKMeans' `Train` vector, until stored), `RowIdClusterMapping`, tombstones, `Flat` storage, the other per-query searcher buffers, the
+  (SuperKMeans' `Train` vector, until stored), the pruner's FHT rotator (~32·d bytes), `RowIdClusterMapping`,
+  tombstones, `Flat` storage, the other per-query searcher buffers, the
   single-embedding transform in `Append`, d-sized and per-cluster (k-sized) arrays, the split's
   `SplitPartition` positions and k=2 assignments, `MmapFile` and Eigen's QR internals.
   `IPDXIndex::GetAllocatedSizeInBytes()` counts the routed buffers an index keeps (cluster data, centroids,

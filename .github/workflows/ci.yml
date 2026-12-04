@@ -137,7 +137,7 @@ jobs:
           version: 3.1.71
 
       - name: Configure
-        run: emcmake cmake -B build -DPDX_COMPILE_TESTS=ON -DPDX_SKIP_FFTW=ON -DCMAKE_BUILD_TYPE=Release
+        run: emcmake cmake -B build -DPDX_COMPILE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 
       - name: Build tests
         run: cmake --build build -j$(nproc) --target tests

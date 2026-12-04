@@ -1,5 +1,3 @@
-#undef HAS_FFTW
-
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -706,6 +704,41 @@ TEST(StreamSerialization, SAQPruningSignificanceSurvivesAStreamLoad) {
     index.CalibratePruningBound();
     loaded_saq.CalibratePruningBound();
     EXPECT_EQ(epsilons(loaded_saq), epsilons(index));
+}
+
+TEST(RotationSerialization, RoundTripRotatesIdentically) {
+    const std::pair<uint32_t, PDX::RotationKind> cases[] = {
+        {100u, PDX::RotationKind::DENSE},
+        {384u, PDX::RotationKind::FHT},
+    };
+    skmeans::VanillaAllocator allocator;
+    for (const auto& [d, kind] : cases) {
+        SCOPED_TRACE("Testing d=" + std::to_string(d));
+        const PDX::ADSamplingPruner pruner(d, TestUtils::SEED);
+        ASSERT_EQ(pruner.GetRotationKind(), kind);
+        std::stringstream stream;
+        PDX::WriteRotation(stream, pruner);
+        PDX::StreamReader reader{stream};
+        const auto loaded = PDX::ReadRotation(reader, allocator);
+        EXPECT_EQ(loaded->GetRotationKind(), kind);
+
+        const auto data = TestUtils::LoadTestData(d);
+        const size_t n = TestUtils::N_QUERIES;
+        std::vector<float> expected(n * d);
+        std::vector<float> actual(n * d);
+        pruner.PreprocessEmbeddings(data.queries.data(), expected.data(), n);
+        loaded->PreprocessEmbeddings(data.queries.data(), actual.data(), n);
+        EXPECT_EQ(std::memcmp(expected.data(), actual.data(), n * d * sizeof(float)), 0);
+    }
+}
+
+TEST(RotationSerialization, UnknownKindThrows) {
+    std::stringstream stream;
+    PDX::WriteValue(stream, static_cast<uint8_t>(7));
+    PDX::WriteValue(stream, static_cast<uint32_t>(384));
+    PDX::StreamReader reader{stream};
+    skmeans::VanillaAllocator allocator;
+    EXPECT_THROW(PDX::ReadRotation(reader, allocator), std::runtime_error);
 }
 
 } // namespace

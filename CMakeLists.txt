@@ -14,7 +14,6 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # ── Options ──
 set(PDX_PORTABLE OFF CACHE BOOL "Use portable SIMD flags instead of -march=native (for wheel builds)")
 set(PDX_MARCH "native" CACHE STRING "Target architecture for -march (e.g. native, haswell, znver4). Empty string disables -march.")
-set(PDX_SKIP_FFTW OFF CACHE BOOL "Skip FFTW dependency entirely")
 set(PDX_COMPILE_TESTS OFF CACHE BOOL "Whether to compile tests")
 set(PDX_COMPILE_BENCHMARKS OFF CACHE BOOL "Whether to compile benchmarks")
 set(PDX_COMPILE_PYTHON ${PROJECT_IS_TOP_LEVEL} CACHE BOOL "Whether to compile the Python bindings (when pybind11 is found)")
@@ -36,15 +35,14 @@ include(FetchContent)
 include(CTest)
 
 # ── SuperKMeans ──
-# Index construction. Its target also brings Eigen, FFTW (optional), the executor and GEMM backends
+# Index construction. Its target also brings Eigen, the executor and GEMM backends
 # (SKMEANS_EXECUTOR, SKMEANS_GEMM) and the architecture flags (-march, MSVC, Emscripten).
 set(SKMEANS_PORTABLE ${PDX_PORTABLE} CACHE BOOL "" FORCE)
 set(SKMEANS_MARCH "${PDX_MARCH}" CACHE STRING "" FORCE)
-set(SKMEANS_SKIP_FFTW ${PDX_SKIP_FFTW} CACHE BOOL "" FORCE)
 set(SKMEANS_COMPILE_PYTHON OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(superkmeans
     GIT_REPOSITORY https://github.com/lkuffo/SuperKMeans.git
-    GIT_TAG f00b55615ffea1ff2ce521de20de1f9479982618
+    GIT_TAG b037870ba34840740bea2055d4d5963199bf365d
 )
 FetchContent_MakeAvailable(superkmeans)
 

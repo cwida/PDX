@@ -164,31 +164,47 @@ inline void WriteStreamHeader(
     config.Save(out);
 }
 
-// The rotation of the file format (Save(path) / Restore(path)): its rows, its columns, then its
-// values.
-inline void WriteRotationMatrix(std::ostream& out, const ADSamplingPruner& pruner) {
-    const auto& matrix = pruner.GetMatrix();
-    WriteValue(out, static_cast<uint32_t>(matrix.rows()));
-    WriteValue(out, static_cast<uint32_t>(matrix.cols()));
-    out.write(
-        reinterpret_cast<const char*>(matrix.data()),
-        static_cast<std::streamsize>(sizeof(float) * matrix.rows() * matrix.cols())
-    );
+// The rotation of the file format (Save(path) / Restore(path)): its kind, its dimensions, then the
+// dense matrix (d × d floats) or the FHT rotator's packed signs.
+inline void WriteRotation(std::ostream& out, const ADSamplingPruner& pruner) {
+    WriteValue(out, static_cast<uint8_t>(pruner.GetRotationKind()));
+    WriteValue(out, pruner.num_dimensions);
+    if (pruner.GetRotationKind() == RotationKind::FHT) {
+        const auto& signs = pruner.GetPackedSigns();
+        out.write(
+            reinterpret_cast<const char*>(signs.data()), static_cast<std::streamsize>(signs.size())
+        );
+    } else {
+        const auto& matrix = pruner.GetMatrix();
+        out.write(
+            reinterpret_cast<const char*>(matrix.data()),
+            static_cast<std::streamsize>(sizeof(float) * matrix.size())
+        );
+    }
 }
 
-struct RotationMatrix {
-    uint32_t rows;
-    skmeans::AllocatedBuffer<float> values;
-};
-
 template <class Reader>
-RotationMatrix ReadRotationMatrix(Reader& reader, MemoryAllocator& allocator) {
-    const auto rows = ReadValue<uint32_t>(reader);
-    const auto cols = ReadValue<uint32_t>(reader);
-    const size_t num_values = static_cast<size_t>(rows) * cols;
-    auto values = skmeans::AllocateBuffer<float>(allocator, num_values);
-    reader.Read(values.get(), sizeof(float) * num_values);
-    return {rows, std::move(values)};
+std::unique_ptr<ADSamplingPruner> ReadRotation(Reader& reader, MemoryAllocator& allocator) {
+    const auto kind = static_cast<RotationKind>(ReadValue<uint8_t>(reader));
+    const auto num_dimensions = ReadValue<uint32_t>(reader);
+    switch (kind) {
+    case RotationKind::DENSE: {
+        const size_t num_values = static_cast<size_t>(num_dimensions) * num_dimensions;
+        auto values = skmeans::AllocateBuffer<float>(allocator, num_values);
+        reader.Read(values.get(), sizeof(float) * num_values);
+        return std::make_unique<ADSamplingPruner>(
+            num_dimensions, values.get(), num_dimensions, &allocator
+        );
+    }
+    case RotationKind::FHT: {
+        std::vector<uint8_t> signs(skmeans::FhtBlockRotator::PackedSignsSize(num_dimensions));
+        reader.Read(signs.data(), signs.size());
+        return std::make_unique<ADSamplingPruner>(num_dimensions, std::move(signs), &allocator);
+    }
+    }
+    throw std::runtime_error(
+        "Unknown rotation kind " + std::to_string(static_cast<int>(kind)) + " in a saved index"
+    );
 }
 
 // Dense in row id: PDX assigns row ids by position, so a sparse id space wastes memory here
@@ -371,7 +387,7 @@ class IVFUtils : public skmeans::AllocatorHolder {
             config.sampling_fraction = 1.0f; // For now we are using all points
             config.angular = is_angular;
             config.data_already_rotated = true;
-            config.use_blas_only = !use_superkmeans_pruning;
+            config.pruning = use_superkmeans_pruning;
             config.suppress_warnings = true;
             config.iters_mesoclustering = 3;
             config.iters_fineclustering = 5;
@@ -396,7 +412,7 @@ class IVFUtils : public skmeans::AllocatorHolder {
             config.sampling_fraction = chosen_sampling_fraction;
             config.angular = is_angular;
             config.data_already_rotated = true;
-            config.use_blas_only = !use_superkmeans_pruning;
+            config.pruning = use_superkmeans_pruning;
             config.suppress_warnings = true;
             config.iters = kmeans_iters;
             config.seed = seed;

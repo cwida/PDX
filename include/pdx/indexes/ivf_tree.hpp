@@ -89,7 +89,7 @@ class PDXTreeIndex : public IPDXIndex {
 
         std::ofstream out(path, std::ios::binary);
         WriteValue(out, MakeIndexTypeByte(GetIndexType(), config.centroid_quantization));
-        WriteRotationMatrix(out, *pruner);
+        WriteRotation(out, *pruner);
         index.Save(out);
     }
 
@@ -100,17 +100,14 @@ class PDXTreeIndex : public IPDXIndex {
 
         // Index type flag
         config.centroid_quantization = GetCentroidQuantizationFromByte(ReadValue<uint8_t>(reader));
-        const auto matrix = ReadRotationMatrix(reader, GetAllocator());
+        owned_pruner = ReadRotation(reader, GetAllocator());
         index.SetAllocator(&GetAllocator());
         index.Load(reader, config.centroid_quantization);
         d = index.num_dimensions;
         config.num_dimensions = d;
         config.normalize = index.is_normalized;
 
-        // Create pruner and searchers
-        owned_pruner = std::make_unique<PDX::ADSamplingPruner>(
-            d, matrix.values.get(), matrix.rows, &GetAllocator()
-        );
+        // Create searchers
         pruner = owned_pruner.get();
         searcher = std::make_unique<PDX::PDXearch<Q>>(index, *pruner);
         top_level_searcher = std::make_unique<PDX::PDXearch<F32>>(index.l0, *pruner);
@@ -594,16 +591,9 @@ class PDXTreeIndex : public IPDXIndex {
         size_t size = sizeof(*this);
         // IVFTree heap allocations (L1 + L0 clusters and centroids)
         size += index.GetInMemorySizeInBytes() - sizeof(index);
-        // Pruner: rotation matrix or flip_masks (DCT mode) + ratios vector (only if owned)
+        // Pruner (only if owned)
         if (owned_pruner) {
-            size += sizeof(*pruner);
-            const auto& m = pruner->GetMatrix();
-            // matrix heap data (1 x D for DCT sign vector, D x D for full rotation)
-            size += static_cast<size_t>(m.rows()) * m.cols() * sizeof(float);
-            size += pruner->num_dimensions * sizeof(float); // ratios
-            if (m.rows() == 1) {
-                size += pruner->num_dimensions * sizeof(uint32_t); // flip_masks
-            }
+            size += owned_pruner->GetInMemorySizeInBytes();
         }
         if (searcher) {
             size += sizeof(*searcher);

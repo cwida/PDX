@@ -101,11 +101,6 @@ using ParallelExecutor = skmeans::ParallelExecutor;
 using MemoryAllocator = skmeans::MemoryAllocator;
 
 static constexpr float PROPORTION_HORIZONTAL_DIM = 0.75f;
-static constexpr size_t D_THRESHOLD_FOR_DCT_ROTATION = 512;
-
-inline bool IsPowerOf2(const uint32_t x) {
-    return x > 0 && (x & (x - 1)) == 0;
-}
 static constexpr size_t PDX_MAX_DIMS = 16384;
 static constexpr size_t H_DIM_SIZE = 64;
 static constexpr size_t U8_INTERLEAVE_SIZE = 4;
@@ -235,6 +230,8 @@ enum class PDXIndexType : uint8_t {
 };
 
 enum class CentroidQuantization : uint8_t { F32 = 0, LVQ8 = 1, LVQ4 = 2 };
+
+enum class RotationKind : uint8_t { DENSE = 0, FHT = 1 };
 
 enum class ClusterStorageOrder : uint8_t { ID = 0, NEAREST_CENTROID_CHAIN = 1 };
 

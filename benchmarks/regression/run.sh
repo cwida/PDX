@@ -19,7 +19,7 @@ CMAKE_ARGS=${REGRESSION_CMAKE_ARGS:-}
 
 build() {
     cmake -S "$SCRIPT_DIR" -B "$BUILD_DIR/$1" -Wno-dev -DCMAKE_BUILD_TYPE=Release \
-        -DPDX_SOURCE_DIR="$2" -DPDX_SKIP_FFTW=ON $CMAKE_ARGS &&
+        -DPDX_SOURCE_DIR="$2" $CMAKE_ARGS &&
         cmake --build "$BUILD_DIR/$1" --parallel
 }
 

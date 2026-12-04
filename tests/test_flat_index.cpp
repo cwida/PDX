@@ -1,5 +1,3 @@
-#undef HAS_FFTW
-
 #include <gtest/gtest.h>
 #include <memory>
 #include <vector>
