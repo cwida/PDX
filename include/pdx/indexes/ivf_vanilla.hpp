@@ -64,6 +64,7 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     virtual std::pair<uint64_t, uint64_t> GetClusterSketchRange(uint32_t /*cluster_id*/) const {
         throw std::logic_error("GetClusterSketchRange: the index does not page its clusters");
     }
+    virtual uint64_t GetPagedDataSizeInBytes() const { return 0; }
     virtual uint32_t GetNumDimensions() const = 0;
     virtual uint32_t GetNumClusters() const = 0;
     virtual size_t GetNumEmbeddings() const = 0;
@@ -342,6 +343,8 @@ class PDXIndex : public IPDXIndex {
             index.clusters[cluster_id].GetSavedSketchesSizeInBytes()
         };
     }
+
+    uint64_t GetPagedDataSizeInBytes() const override { return index.GetPagedDataSizeInBytes(); }
 
     std::vector<PDX::KNNCandidate> Search(const float* query_embedding, size_t knn) const override {
         return searcher->Search(query_embedding, knn);

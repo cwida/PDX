@@ -297,6 +297,17 @@ class IVF : public skmeans::AllocatorHolder {
                (GetValuesPerEmbedding() * sizeof(data_t) + sizeof(uint32_t));
     }
 
+    [[nodiscard]] uint64_t GetPagedDataSizeInBytes() const {
+        uint64_t size = 0;
+        for (uint32_t cluster_id = 0; cluster_id < num_clusters; ++cluster_id) {
+            size += GetClusterDataSizeInBytes(clusters[cluster_id].num_embeddings);
+            if (HasSketches()) {
+                size += clusters[cluster_id].GetSavedSketchesSizeInBytes();
+            }
+        }
+        return size;
+    }
+
     // The first half of the stream format (SaveToStream): what a search keeps in memory, with the
     // offset of each cluster in the cluster data that follows (SaveClusterData).
     void SaveResidentData(std::ostream& out, const uint32_t* storage_order) const {

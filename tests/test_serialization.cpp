@@ -378,6 +378,50 @@ TEST_P(StreamSerializationTest, ResidentDataLoadSearchesThroughTheClusterSource)
     }
 }
 
+// The paged data is the end of the stream that loading the resident data leaves out, with and
+// without sketches, after deletes that SaveToStream compacts away
+TEST_P(StreamSerializationTest, PagedDataIsTheStreamAfterTheResidentData) {
+    const std::string& index_type = GetParam();
+    const size_t d = 128;
+    auto data = TestUtils::LoadTestData(d);
+    const bool pages_clusters = index_type == "pdx_f32" || index_type == "pdx_u8" ||
+                                index_type == "pdx_saq3" || index_type == "pdx_saq4";
+    for (const bool sketches : {false, true}) {
+        // Flat and the tree have no sketches.
+        if (sketches && !pages_clusters) {
+            continue;
+        }
+        const PDX::PDXIndexConfig config{
+            .num_dimensions = static_cast<uint32_t>(d),
+            .distance_metric = PDX::DistanceMetric::L2SQ,
+            .seed = TestUtils::SEED,
+            .normalize = true,
+            .sampling_fraction = 1.0f,
+            .hierarchical_indexing = true,
+            .build_cluster_sketches = sketches,
+        };
+        auto shared_rotation =
+            MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
+        PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
+        auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
+        index->BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+        for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; row_id += 500) {
+            index->Delete(row_id);
+        }
+
+        std::stringstream stream;
+        index->SaveToStream(stream);
+        const auto stream_size = static_cast<uint64_t>(stream.str().size());
+        SavedStreamClusterSource source(stream.str());
+        auto loaded = PDX::LoadPDXIndexFromStream(stream, pruner, &source);
+        const auto resident_size = static_cast<uint64_t>(stream.tellg());
+
+        EXPECT_EQ(index->GetPagedDataSizeInBytes(), stream_size - resident_size) << sketches;
+        EXPECT_EQ(loaded->GetPagedDataSizeInBytes(), stream_size - resident_size) << sketches;
+        EXPECT_EQ(index->GetPagedDataSizeInBytes() > 0, pages_clusters) << sketches;
+    }
+}
+
 // An index with empty clusters (more clusters than distinct rows) loads back from its stream
 TEST_P(StreamSerializationTest, LoadsAnIndexWithEmptyClusters) {
     const std::string& index_type = GetParam();
