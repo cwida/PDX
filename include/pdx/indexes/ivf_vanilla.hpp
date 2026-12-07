@@ -64,9 +64,6 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     virtual std::pair<uint64_t, uint64_t> GetClusterSketchRange(uint32_t /*cluster_id*/) const {
         throw std::logic_error("GetClusterSketchRange: the index does not page its clusters");
     }
-    // The bytes at the end of the stream SaveToStream last wrote (or the index was loaded from)
-    // that LoadResidentDataFromStream leaves out: the clusters' data and sketches. 0 for indexes
-    // that cannot page their clusters.
     virtual uint64_t GetPagedDataSizeInBytes() const { return 0; }
     virtual uint32_t GetNumDimensions() const = 0;
     virtual uint32_t GetNumClusters() const = 0;

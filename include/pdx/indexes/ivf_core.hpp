@@ -297,7 +297,6 @@ class IVF : public skmeans::AllocatorHolder {
                (GetValuesPerEmbedding() * sizeof(data_t) + sizeof(uint32_t));
     }
 
-    // What SaveClusterData and SaveSketchData write, as SaveResidentData lays it out.
     [[nodiscard]] uint64_t GetPagedDataSizeInBytes() const {
         uint64_t size = 0;
         for (uint32_t cluster_id = 0; cluster_id < num_clusters; ++cluster_id) {
