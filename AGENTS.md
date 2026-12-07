@@ -117,7 +117,9 @@ Serialization / benchmark ids follow `PDXIndexType` in `common.hpp` (`pdx_f32`, 
   stride `used_capacity`), which locates them with `GetClusterDataRange`. With cluster sketches, `AcquireSketch`/
   `ReleaseSketch` give a cluster's sketch batches (`GetClusterSketchRange`, from the same start as the cluster data)
   and `IsClusterCached` hints whether `Acquire` would find the bytes in memory; all three have defaults (no sketch, not
-  cached). Such an index is read-only but for `Delete`,
+  cached). `GetPagedDataSizeInBytes` is the size of what the resident load leaves out (cluster data and sketches;
+  0 for Flat and the tree), so a caller that writes the stream knows where its resident data ends: call it right
+  after `SaveToStream`, which compacts the clusters first. Such an index is read-only but for `Delete`,
   which only tombstones (no `CheckClusterHealth`): the caller replays its deletes on a full load before rewriting it.
   `Append` throws; `GetEmbeddingsFromIndexByRowIds` acquires each cluster it reads once.
 - Every format is implemented once: the `Load` functions are templates over a reader (`BufferReader` for buffers,
