@@ -26,8 +26,25 @@ class PredicateEvaluator {
     )
         : n_clusters(n_clusters) {
         n_passing_tuples = skmeans::AllocateZeroedBuffer<uint32_t>(allocator, n_clusters);
-        selection_vector = skmeans::AllocateZeroedBuffer<uint8_t>(allocator, total_num_embeddings);
+        // One more byte: the slot of the rows that are not in the index (RowIdClusterMapping)
+        selection_vector =
+            skmeans::AllocateZeroedBuffer<uint8_t>(allocator, total_num_embeddings + 1);
     };
+
+    // Counts the passing tuples from the selection vector. total_capacity: its size, without the
+    // extra byte.
+    void CountPassingTuples(const size_t* cluster_offsets, size_t total_capacity) {
+        total_passing_tuples = 0;
+        for (size_t c = 0; c < n_clusters; c++) {
+            const size_t cluster_end = c + 1 < n_clusters ? cluster_offsets[c + 1] : total_capacity;
+            uint32_t n_passing = 0;
+            for (size_t slot = cluster_offsets[c]; slot < cluster_end; slot++) {
+                n_passing += selection_vector[slot];
+            }
+            n_passing_tuples[c] = n_passing;
+            total_passing_tuples += n_passing;
+        }
+    }
 
     std::pair<uint8_t*, uint32_t> GetSelectionVector(
         const size_t cluster_id,

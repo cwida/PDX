@@ -207,31 +207,190 @@ std::unique_ptr<ADSamplingPruner> ReadRotation(Reader& reader, MemoryAllocator& 
     );
 }
 
+// PAIRS: (cluster, index in cluster) per row. SLOTS: the row's position in a PredicateEvaluator's
+// selection vector (its cluster's offset + its index), for an index that stopped receiving appends.
+enum class RowIdMappingFormat : uint8_t { PAIRS = 0, SLOTS = 1 };
+
 // Dense in row id: PDX assigns row ids by position, so a sparse id space wastes memory here
 struct RowIdClusterMapping {
     using entry_t = std::pair<uint32_t, uint32_t>;
     static_assert(sizeof(entry_t) == 2 * sizeof(uint32_t));
     static constexpr entry_t DELETED{DELETED_MARKER, DELETED_MARKER};
+    static constexpr RowIdMappingFormat PAIRS = RowIdMappingFormat::PAIRS;
+    static constexpr RowIdMappingFormat SLOTS = RowIdMappingFormat::SLOTS;
 
+    // The slot of deleted and absent rows: one past every cluster's slots
+    [[nodiscard]] uint32_t DeletedSlot() const { return slot_offsets.back(); }
+
+    template <RowIdMappingFormat F>
     void Set(size_t row_id, uint32_t cluster_id, uint32_t idx_in_cluster) {
-        assert(row_id >= base_row_id);
+        assert(format == F && row_id >= base_row_id);
         const size_t position = row_id - base_row_id;
-        if (position >= entries.size()) {
-            entries.resize(std::max(position + 1, entries.size() * 2), DELETED);
+        if constexpr (F == PAIRS) {
+            if (position >= entries.size()) {
+                entries.resize(std::max(position + 1, entries.size() * 2), DELETED);
+            }
+            entries[position] = {cluster_id, idx_in_cluster};
+        } else {
+            if (position >= slots.size()) {
+                slots.resize(std::max(position + 1, slots.size() * 2), DeletedSlot());
+            }
+            slots[position] = slot_offsets[cluster_id] + idx_in_cluster;
         }
-        entries[position] = {cluster_id, idx_in_cluster};
     }
 
+    template <RowIdMappingFormat F>
     void Delete(size_t row_id) {
-        if (row_id >= base_row_id && row_id - base_row_id < entries.size()) {
-            entries[row_id - base_row_id] = DELETED;
+        assert(format == F);
+        const size_t position = row_id - base_row_id;
+        if constexpr (F == PAIRS) {
+            if (row_id >= base_row_id && position < entries.size()) {
+                entries[position] = DELETED;
+            }
+        } else {
+            if (row_id >= base_row_id && position < slots.size()) {
+                slots[position] = DeletedSlot();
+            }
         }
     }
 
+    [[nodiscard]] entry_t SlotToEntry(uint32_t slot) const {
+        if (slot == DeletedSlot()) {
+            return DELETED;
+        }
+        // The last cluster that starts at or before the slot (empty clusters share an offset)
+        const auto next = std::upper_bound(slot_offsets.begin(), slot_offsets.end() - 1, slot);
+        const auto cluster_id = static_cast<uint32_t>(next - slot_offsets.begin() - 1);
+        return {cluster_id, slot - slot_offsets[cluster_id]};
+    }
+
+    void BuildSlotBlockClusters() {
+        const auto num_clusters = static_cast<uint32_t>(slot_offsets.size() - 1);
+        slot_block_clusters.resize((static_cast<size_t>(DeletedSlot()) >> SLOT_BLOCK_SHIFT) + 1);
+        uint32_t cluster_id = 0;
+        for (size_t block = 0; block < slot_block_clusters.size(); block++) {
+            const size_t first_slot = block << SLOT_BLOCK_SHIFT;
+            // The last cluster that starts at or before the block's first slot
+            while (cluster_id + 1 < num_clusters && slot_offsets[cluster_id + 1] <= first_slot) {
+                cluster_id++;
+            }
+            slot_block_clusters[block] = cluster_id;
+        }
+    }
+
+    template <RowIdMappingFormat F>
     [[nodiscard]] entry_t Get(size_t row_id) const {
-        return row_id >= base_row_id && row_id - base_row_id < entries.size()
-                   ? entries[row_id - base_row_id]
-                   : DELETED;
+        assert(format == F);
+        const size_t position = row_id - base_row_id;
+        if constexpr (F == PAIRS) {
+            return row_id >= base_row_id && position < entries.size() ? entries[position] : DELETED;
+        } else {
+            return row_id >= base_row_id && position < slots.size() ? SlotToEntry(slots[position])
+                                                                    : DELETED;
+        }
+    }
+
+    template <RowIdMappingFormat F>
+    [[nodiscard]] bool Contains(size_t row_id) const {
+        assert(format == F);
+        const size_t position = row_id - base_row_id;
+        if constexpr (F == PAIRS) {
+            return row_id >= base_row_id && position < entries.size() &&
+                   entries[position].first != DELETED_MARKER;
+        } else {
+            return row_id >= base_row_id && position < slots.size() &&
+                   slots[position] != DeletedSlot();
+        }
+    }
+
+    // Sets the selection byte of every row id that is in the index. selection_vector: zeroed,
+    // total capacity + 1 bytes. cluster_offsets: the index's (PAIRS only).
+    // No restrict on these pointers, so the compiler can't turn loops into gathers (slow in AMD).
+    // slower with AVX-512.
+    template <RowIdMappingFormat F>
+    void MarkPassingRows(
+        const std::vector<size_t>& row_ids,
+        const size_t* cluster_offsets,
+        uint8_t* selection_vector
+    ) const {
+        assert(format == F);
+        const size_t* ids = row_ids.data();
+        const size_t num_ids = row_ids.size();
+        const size_t base = base_row_id;
+        if constexpr (F == PAIRS) {
+            const entry_t* row_entries = entries.data();
+            const size_t num_entries = entries.size();
+            for (size_t i = 0; i < num_ids; i++) {
+                // A row id below the base wraps around to a position past the end
+                const size_t position = ids[i] - base;
+                if (position >= num_entries || row_entries[position].first == DELETED_MARKER) {
+                    continue;
+                }
+                const entry_t entry = row_entries[position];
+                selection_vector[cluster_offsets[entry.first] + entry.second] = 1;
+            }
+        } else {
+            const uint32_t* row_slots = slots.data();
+            const size_t num_slots = slots.size();
+            const uint32_t deleted_slot = DeletedSlot();
+            for (size_t i = 0; i < num_ids; i++) {
+                const size_t position = ids[i] - base;
+                selection_vector[position < num_slots ? row_slots[position] : deleted_slot] = 1;
+            }
+            selection_vector[deleted_slot] = 0;
+        }
+    }
+
+    // MarkPassingRows for a short list of row ids: also counts them per cluster (n_passing_tuples:
+    // zeroed), so that nothing reads the whole selection vector. Returns how many it marked.
+    template <RowIdMappingFormat F>
+    size_t MarkAndCountPassingRows(
+        const std::vector<size_t>& row_ids,
+        const size_t* cluster_offsets,
+        uint8_t* selection_vector,
+        uint32_t* n_passing_tuples
+    ) const {
+        assert(format == F);
+        const size_t* ids = row_ids.data();
+        const size_t num_ids = row_ids.size();
+        const size_t base = base_row_id;
+        size_t num_marked = 0;
+        if constexpr (F == PAIRS) {
+            const entry_t* row_entries = entries.data();
+            const size_t num_entries = entries.size();
+            for (size_t i = 0; i < num_ids; i++) {
+                const size_t position = ids[i] - base;
+                if (position >= num_entries || row_entries[position].first == DELETED_MARKER) {
+                    continue;
+                }
+                const entry_t entry = row_entries[position];
+                selection_vector[cluster_offsets[entry.first] + entry.second] = 1;
+                n_passing_tuples[entry.first]++;
+                num_marked++;
+            }
+        } else {
+            const uint32_t* row_slots = slots.data();
+            const uint32_t* offsets = slot_offsets.data();
+            const uint32_t* block_clusters = slot_block_clusters.data();
+            const size_t num_slots = slots.size();
+            const uint32_t deleted_slot = DeletedSlot();
+            for (size_t i = 0; i < num_ids; i++) {
+                const size_t position = ids[i] - base;
+                if (position >= num_slots || row_slots[position] == deleted_slot) {
+                    continue;
+                }
+                const uint32_t slot = row_slots[position];
+                selection_vector[slot] = 1;
+                // From the cluster of the block's first slot to the slot's own
+                uint32_t cluster_id = block_clusters[slot >> SLOT_BLOCK_SHIFT];
+                while (offsets[cluster_id + 1] <= slot) {
+                    cluster_id++;
+                }
+                n_passing_tuples[cluster_id]++;
+                num_marked++;
+            }
+        }
+        return num_marked;
     }
 
     template <class Clusters>
@@ -242,6 +401,11 @@ struct RowIdClusterMapping {
                 size = std::max(size, clusters[c].indices[p] - base_row_id + 1);
             }
         }
+        // Always into PAIRS
+        std::vector<uint32_t>().swap(slots);
+        std::vector<uint32_t>().swap(slot_offsets);
+        std::vector<uint32_t>().swap(slot_block_clusters);
+        format = PAIRS;
         entries.assign(size, DELETED);
         for (uint32_t c = 0; c < num_clusters; c++) {
             for (uint32_t p = 0; p < clusters[c].num_embeddings; p++) {
@@ -250,9 +414,58 @@ struct RowIdClusterMapping {
         }
     }
 
+    // PAIRS -> SLOTS, valid until the index's cluster offsets change. Returns false and stays in
+    // PAIRS when the slots do not fit 32 bits.
+    bool Freeze(const size_t* cluster_offsets, uint32_t num_clusters, size_t total_capacity) {
+        assert(format == PAIRS);
+        if (total_capacity >= DELETED_MARKER) {
+            return false;
+        }
+        slot_offsets.assign(cluster_offsets, cluster_offsets + num_clusters);
+        slot_offsets.push_back(static_cast<uint32_t>(total_capacity));
+        BuildSlotBlockClusters();
+        slots.resize(entries.size());
+        for (size_t position = 0; position < entries.size(); position++) {
+            const entry_t entry = entries[position];
+            slots[position] = entry.first == DELETED_MARKER
+                                  ? DeletedSlot()
+                                  : slot_offsets[entry.first] + entry.second;
+        }
+        std::vector<entry_t>().swap(entries);
+        format = SLOTS;
+        return true;
+    }
+
+    // SLOTS -> PAIRS
+    void Thaw() {
+        assert(format == SLOTS);
+        entries.resize(slots.size());
+        for (size_t position = 0; position < slots.size(); position++) {
+            entries[position] = SlotToEntry(slots[position]);
+        }
+        std::vector<uint32_t>().swap(slots);
+        std::vector<uint32_t>().swap(slot_offsets);
+        std::vector<uint32_t>().swap(slot_block_clusters);
+        format = PAIRS;
+    }
+
     // Without the trailing deleted entries that Set's doubling leaves. base_row_id is in the
     // config.
     void Save(std::ostream& out) const {
+        WriteValue(out, static_cast<uint8_t>(format));
+        if (format == SLOTS) {
+            WriteValue(out, static_cast<uint64_t>(slots.size()));
+            out.write(
+                reinterpret_cast<const char*>(slots.data()),
+                static_cast<std::streamsize>(slots.size() * sizeof(uint32_t))
+            );
+            WriteValue(out, static_cast<uint64_t>(slot_offsets.size()));
+            out.write(
+                reinterpret_cast<const char*>(slot_offsets.data()),
+                static_cast<std::streamsize>(slot_offsets.size() * sizeof(uint32_t))
+            );
+            return;
+        }
         size_t num_entries = entries.size();
         while (num_entries > 0 && entries[num_entries - 1] == DELETED) {
             num_entries--;
@@ -266,14 +479,47 @@ struct RowIdClusterMapping {
 
     template <class Reader>
     void Load(Reader& reader) {
+        const auto saved_format = ReadValue<uint8_t>(reader);
+        if (saved_format > static_cast<uint8_t>(SLOTS)) {
+            throw std::runtime_error(
+                "Unknown row id mapping format " + std::to_string(saved_format) +
+                " in a saved index"
+            );
+        }
+        format = static_cast<RowIdMappingFormat>(saved_format);
+        if (format == SLOTS) {
+            slots.resize(static_cast<size_t>(ReadValue<uint64_t>(reader)));
+            reader.Read(slots.data(), slots.size() * sizeof(uint32_t));
+            slot_offsets.resize(static_cast<size_t>(ReadValue<uint64_t>(reader)));
+            reader.Read(slot_offsets.data(), slot_offsets.size() * sizeof(uint32_t));
+            BuildSlotBlockClusters();
+            return;
+        }
         entries.resize(static_cast<size_t>(ReadValue<uint64_t>(reader)));
         reader.Read(entries.data(), entries.size() * sizeof(entry_t));
     }
 
-    [[nodiscard]] size_t SizeInBytes() const { return entries.size() * sizeof(entry_t); }
+    [[nodiscard]] size_t SizeInBytes() const {
+        return entries.size() * sizeof(entry_t) +
+               (slots.size() + slot_offsets.size() + slot_block_clusters.size()) * sizeof(uint32_t);
+    }
 
+    RowIdMappingFormat format = RowIdMappingFormat::PAIRS;
     size_t base_row_id = 0;
+    // Only the vector of the current format holds data
     std::vector<entry_t> entries;
+    std::vector<uint32_t> slots;
+    // SLOTS: each cluster's offset the slots were built from, then the total capacity, which is
+    // the slot of deleted and absent rows.
+    std::vector<uint32_t> slot_offsets;
+    // SLOTS: the cluster of the first slot of every block of slots, to find a slot's cluster
+    // without a search. Derived from slot_offsets (not saved).
+    std::vector<uint32_t> slot_block_clusters;
+    static constexpr uint32_t SLOT_BLOCK_SHIFT = 6; // blocks of 2^6
+    // Obtaining the per cluster count of passing tuples is not trivial
+    // If there fewer than (1/32)% pass: do per-row lookups (MarkAndCountPassingRows)
+    // Otherwise: a full scan + running sums of the selection vector.
+    static constexpr size_t COUNT_PER_ROW_CAPACITY_DIVISOR = 32;
 };
 
 // The index build steps that run in parallel, on the executor and allocator they are given
@@ -1242,8 +1488,11 @@ inline void GetEmbeddingsFromIndexByRowIdsImpl(
     using data_t = pdx_data_t<Q>;
     const size_t d = index.num_dimensions;
     std::vector<RowIdClusterMapping::entry_t> locations(row_ids.size());
+    const bool has_slots = row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS;
     for (size_t i = 0; i < row_ids.size(); i++) {
-        locations[i] = row_id_cluster_mapping.Get(row_ids[i]);
+        locations[i] = has_slots
+                           ? row_id_cluster_mapping.Get<RowIdClusterMapping::SLOTS>(row_ids[i])
+                           : row_id_cluster_mapping.Get<RowIdClusterMapping::PAIRS>(row_ids[i]);
         if (locations[i].first == DELETED_MARKER) {
             throw std::invalid_argument(
                 "GetEmbeddingsFromIndexByRowIds: a row id is not in the index"

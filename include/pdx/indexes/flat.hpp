@@ -87,7 +87,7 @@ class FlatIndex : public IPDXIndex {
             const auto position = index.AppendEmbedding(
                 static_cast<uint32_t>(row_ids[i]), preprocessed + i * index.num_dimensions
             );
-            row_id_cluster_mapping.Set(row_ids[i], 0, position);
+            row_id_cluster_mapping.Set<RowIdClusterMapping::PAIRS>(row_ids[i], 0, position);
         }
     }
 
@@ -106,7 +106,7 @@ class FlatIndex : public IPDXIndex {
         }
         const float* preprocessed = config.is_data_transformed ? embedding : transformed.get();
         const auto position = index.AppendEmbedding(static_cast<uint32_t>(row_id), preprocessed);
-        row_id_cluster_mapping.Set(row_id, 0, position);
+        row_id_cluster_mapping.Set<RowIdClusterMapping::PAIRS>(row_id, 0, position);
     }
 
     void BulkAppend(const size_t* row_ids, const float* embeddings, size_t num_embeddings)
@@ -132,7 +132,7 @@ class FlatIndex : public IPDXIndex {
         for (size_t i = 0; i < num_embeddings; i++) {
             const auto position =
                 index.AppendEmbedding(static_cast<uint32_t>(row_ids[i]), preprocessed + i * d);
-            row_id_cluster_mapping.Set(row_ids[i], 0, position);
+            row_id_cluster_mapping.Set<RowIdClusterMapping::PAIRS>(row_ids[i], 0, position);
         }
     }
 
@@ -142,12 +142,12 @@ class FlatIndex : public IPDXIndex {
             return false;
         }
         index.DeleteEmbedding(position);
-        row_id_cluster_mapping.Delete(row_id);
+        row_id_cluster_mapping.Delete<RowIdClusterMapping::PAIRS>(row_id);
         return true;
     }
 
     std::pair<uint32_t, uint32_t> GetRowIdMapping(size_t row_id) const override {
-        return row_id_cluster_mapping.Get(row_id);
+        return row_id_cluster_mapping.Get<RowIdClusterMapping::PAIRS>(row_id);
     }
 
     std::vector<KNNCandidate> Search(const float* query_embedding, size_t knn) const override {
@@ -395,7 +395,9 @@ class FlatIndex : public IPDXIndex {
     void BuildRowIdClusterMapping() {
         row_id_cluster_mapping.entries.clear();
         for (size_t position = 0; position < index.UsedCapacity(); position++) {
-            row_id_cluster_mapping.Set(index.indices[position], 0, static_cast<uint32_t>(position));
+            row_id_cluster_mapping.Set<RowIdClusterMapping::PAIRS>(
+                index.indices[position], 0, static_cast<uint32_t>(position)
+            );
         }
     }
 

@@ -96,7 +96,9 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     // Merges the clusters that logical deletes left underfull, as a Delete would have.
     virtual void CheckClustersHealth() {}
     virtual std::pair<uint32_t, uint32_t> GetRowIdMapping(size_t row_id) const = 0;
-    bool Contains(size_t row_id) const { return GetRowIdMapping(row_id).first != DELETED_MARKER; }
+    virtual bool Contains(size_t row_id) const {
+        return GetRowIdMapping(row_id).first != DELETED_MARKER;
+    }
     // Resumable search into the caller's TopKHeap (construct it thread_safe when several cursors
     // share it); passing_row_ids to filter (nullptr: unfiltered). clusters_access_order: the
     // query's GetClustersAccessOrder, so that several searches of one query rank the clusters once
@@ -201,6 +203,27 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
   private:
     std::unique_ptr<ParallelExecutor> owned_executor;
 };
+
+// Fills a new evaluator with the rows of passing_row_ids that the mapping holds
+template <RowIdMappingFormat F>
+void FillPredicateEvaluator(
+    const RowIdClusterMapping& mapping,
+    const std::vector<size_t>& passing_row_ids,
+    const size_t* cluster_offsets,
+    size_t total_capacity,
+    PredicateEvaluator& evaluator
+) {
+    uint8_t* selection_vector = evaluator.selection_vector.get();
+    if (passing_row_ids.size() <
+        total_capacity / RowIdClusterMapping::COUNT_PER_ROW_CAPACITY_DIVISOR) {
+        evaluator.total_passing_tuples = mapping.MarkAndCountPassingRows<F>(
+            passing_row_ids, cluster_offsets, selection_vector, evaluator.n_passing_tuples.get()
+        );
+    } else {
+        mapping.MarkPassingRows<F>(passing_row_ids, cluster_offsets, selection_vector);
+        evaluator.CountPassingTuples(cluster_offsets, total_capacity);
+    }
+}
 
 template <PDX::Quantization Q>
 class PDXIndex : public IPDXIndex {
@@ -313,6 +336,7 @@ class PDXIndex : public IPDXIndex {
         StreamReader reader{in};
         index.LoadResidentData(reader, config.centroid_quantization);
         row_id_cluster_mapping.Load(reader);
+        config.expect_appends = row_id_cluster_mapping.format == RowIdClusterMapping::PAIRS;
         const uint64_t cluster_data_end = index.LoadClusterData(reader);
         if (index.HasSketches()) {
             index.LoadSketchData(reader, cluster_data_end);
@@ -487,7 +511,17 @@ class PDXIndex : public IPDXIndex {
     const PDX::PDXearch<Q>& GetSearcher() const { return *searcher; }
 
     std::pair<uint32_t, uint32_t> GetRowIdMapping(size_t row_id) const override {
-        return row_id_cluster_mapping.Get(row_id);
+        return row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS
+                   ? row_id_cluster_mapping.Get<RowIdClusterMapping::SLOTS>(row_id)
+                   : row_id_cluster_mapping.Get<RowIdClusterMapping::PAIRS>(row_id);
+    }
+
+    RowIdMappingFormat GetRowIdMappingFormat() const { return row_id_cluster_mapping.format; }
+
+    bool Contains(size_t row_id) const override {
+        return row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS
+                   ? row_id_cluster_mapping.Contains<RowIdClusterMapping::SLOTS>(row_id)
+                   : row_id_cluster_mapping.Contains<RowIdClusterMapping::PAIRS>(row_id);
     }
 
     uint32_t GetNumDimensions() const override { return index.num_dimensions; }
@@ -696,6 +730,9 @@ class PDXIndex : public IPDXIndex {
 
         searcher = std::make_unique<PDX::PDXearch<Q>>(index, *pruner);
         BuildRowIdClusterMapping();
+        if (!config.expect_appends) {
+            FreezeRowIdMapping();
+        }
     }
 
     // ******************************************
@@ -711,6 +748,7 @@ class PDXIndex : public IPDXIndex {
                 "Append: row_id " + std::to_string(row_id) + " already exists in the index"
             );
         }
+        config.expect_appends = true;
         ReserveClusterSlotIfNeeded();
         skmeans::ParallelSection parallel_section(GetExecutor());
 
@@ -757,6 +795,8 @@ class PDXIndex : public IPDXIndex {
         if (searcher->cluster_source) {
             throw std::logic_error("BulkAppend: the index was loaded without its clusters' data");
         }
+        config.expect_appends = true;
+        ThawRowIdMapping();
         skmeans::ParallelSection parallel_section(GetExecutor());
         const IVFUtils ivf_utils(GetExecutor(), &GetAllocator());
         skmeans::AllocatedBuffer<float> transformed;
@@ -799,6 +839,9 @@ class PDXIndex : public IPDXIndex {
         index.total_num_embeddings--;
         if (cluster.data && !logical_only) {
             CheckClusterHealth(cluster);
+            if (!config.expect_appends) {
+                FreezeRowIdMapping();
+            }
         }
         return true;
     }
@@ -813,6 +856,9 @@ class PDXIndex : public IPDXIndex {
                 CheckClusterHealth(cluster);
             }
         }
+        if (!config.expect_appends) {
+            FreezeRowIdMapping();
+        }
     }
 
     void ShrinkToFit() override {
@@ -826,7 +872,11 @@ class PDXIndex : public IPDXIndex {
             cluster.ShrinkToFit();
         }
         index.centroids.ShrinkToFit();
+        // The capacities changed: the slots are rebuilt on the new offsets
+        ThawRowIdMapping();
         index.ComputeClusterOffsets();
+        config.expect_appends = false;
+        FreezeRowIdMapping();
     }
 
     // Recalibrates the SAQ pruning bound on rows of this index, taken as BulkAppend takes them
@@ -1024,13 +1074,43 @@ class PDXIndex : public IPDXIndex {
     }
 
     void SetRowIdMapping(uint32_t row_id, uint32_t cluster_id, uint32_t idx_in_cluster) {
-        row_id_cluster_mapping.Set(row_id, cluster_id, idx_in_cluster);
+        if (row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS) {
+            row_id_cluster_mapping.Set<RowIdClusterMapping::SLOTS>(
+                row_id, cluster_id, idx_in_cluster
+            );
+        } else {
+            row_id_cluster_mapping.Set<RowIdClusterMapping::PAIRS>(
+                row_id, cluster_id, idx_in_cluster
+            );
+        }
     }
 
-    void DeleteRowIdMapping(uint32_t row_id) { row_id_cluster_mapping.Delete(row_id); }
+    void DeleteRowIdMapping(uint32_t row_id) {
+        if (row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS) {
+            row_id_cluster_mapping.Delete<RowIdClusterMapping::SLOTS>(row_id);
+        } else {
+            row_id_cluster_mapping.Delete<RowIdClusterMapping::PAIRS>(row_id);
+        }
+    }
 
     void BuildRowIdClusterMapping() {
         row_id_cluster_mapping.Rebuild(index.clusters, index.num_clusters);
+    }
+
+    // After the cluster offsets are final: the mapping's slots hold them
+    void FreezeRowIdMapping() {
+        if (row_id_cluster_mapping.format == RowIdClusterMapping::PAIRS) {
+            row_id_cluster_mapping.Freeze(
+                index.cluster_offsets.get(), index.num_clusters, index.total_capacity
+            );
+        }
+    }
+
+    // Before anything that changes the cluster offsets
+    void ThawRowIdMapping() {
+        if (row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS) {
+            row_id_cluster_mapping.Thaw();
+        }
     }
 
     void CompactClusters() {
@@ -1049,13 +1129,23 @@ class PDXIndex : public IPDXIndex {
         if (index.num_clusters == 0 || index.total_capacity == 0) {
             return evaluator;
         }
-        for (const auto row_id : passing_row_ids) {
-            const auto [cluster_id, index_in_cluster] = GetRowIdMapping(row_id);
-            if (cluster_id == DELETED_MARKER)
-                continue;
-            evaluator.n_passing_tuples[cluster_id]++;
-            evaluator.total_passing_tuples++;
-            evaluator.selection_vector[index.cluster_offsets[cluster_id] + index_in_cluster] = 1;
+        const size_t* cluster_offsets = index.cluster_offsets.get();
+        if (row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS) {
+            FillPredicateEvaluator<RowIdClusterMapping::SLOTS>(
+                row_id_cluster_mapping,
+                passing_row_ids,
+                cluster_offsets,
+                index.total_capacity,
+                evaluator
+            );
+        } else {
+            FillPredicateEvaluator<RowIdClusterMapping::PAIRS>(
+                row_id_cluster_mapping,
+                passing_row_ids,
+                cluster_offsets,
+                index.total_capacity,
+                evaluator
+            );
         }
         return evaluator;
     }
@@ -1127,11 +1217,13 @@ class PDXIndex : public IPDXIndex {
                 }
                 // NOLINTNEXTLINE(bugprone-branch-clone)
             } else if (cluster.max_capacity < config.max_cluster_size) {
+                ThawRowIdMapping();
                 cluster.GrowTo(
                     cluster_t::CapacityFor(cluster.num_embeddings, config.max_cluster_size)
                 );
                 index.ComputeClusterOffsets();
             } else if (split_depth >= SPLIT_CASCADE_MAX_DEPTH || cluster.num_embeddings < 2) {
+                ThawRowIdMapping();
                 cluster.Grow();
                 index.ComputeClusterOffsets();
             } else {
@@ -1144,6 +1236,7 @@ class PDXIndex : public IPDXIndex {
     }
 
     void DestroyAndMergeCluster(cluster_t& cluster) {
+        ThawRowIdMapping();
         PDX_PROFILE_SCOPE("Merge");
         for (const auto& [row_id, new_idx] : cluster.CompactCluster()) {
             SetRowIdMapping(row_id, cluster.id, new_idx);
@@ -1210,6 +1303,7 @@ class PDXIndex : public IPDXIndex {
 
     // Assumes cluster is compacted and has no tombstones
     void SplitCluster(cluster_t& cluster) {
+        ThawRowIdMapping();
         PDX_PROFILE_SCOPE("Split");
         const uint32_t cluster_id = cluster.id;
         const uint32_t d = index.num_dimensions;

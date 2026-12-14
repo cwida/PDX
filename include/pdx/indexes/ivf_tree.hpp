@@ -275,7 +275,7 @@ class PDXTreeIndex : public IPDXIndex {
     }
 
     std::pair<uint32_t, uint32_t> GetRowIdMapping(size_t row_id) const override {
-        return row_id_cluster_mapping.Get(row_id);
+        return row_id_cluster_mapping.Get<RowIdClusterMapping::PAIRS>(row_id);
     }
 
     // Concurrent writes must always go through a single writer thread
@@ -619,10 +619,12 @@ class PDXTreeIndex : public IPDXIndex {
     }
 
     void SetRowIdMapping(uint32_t row_id, uint32_t cluster_id, uint32_t idx_in_cluster) {
-        row_id_cluster_mapping.Set(row_id, cluster_id, idx_in_cluster);
+        row_id_cluster_mapping.Set<RowIdClusterMapping::PAIRS>(row_id, cluster_id, idx_in_cluster);
     }
 
-    void DeleteRowIdMapping(uint32_t row_id) { row_id_cluster_mapping.Delete(row_id); }
+    void DeleteRowIdMapping(uint32_t row_id) {
+        row_id_cluster_mapping.Delete<RowIdClusterMapping::PAIRS>(row_id);
+    }
 
     void BuildRowIdClusterMapping() {
         row_id_cluster_mapping.Rebuild(index.clusters, index.num_clusters);
@@ -648,14 +650,13 @@ class PDXTreeIndex : public IPDXIndex {
         if (index.num_clusters == 0 || index.total_capacity == 0) {
             return evaluator;
         }
-        for (const auto row_id : passing_row_ids) {
-            const auto [cluster_id, index_in_cluster] = GetRowIdMapping(row_id);
-            if (cluster_id == DELETED_MARKER)
-                continue;
-            evaluator.n_passing_tuples[cluster_id]++;
-            evaluator.total_passing_tuples++;
-            evaluator.selection_vector[index.cluster_offsets[cluster_id] + index_in_cluster] = 1;
-        }
+        FillPredicateEvaluator<RowIdClusterMapping::PAIRS>(
+            row_id_cluster_mapping,
+            passing_row_ids,
+            index.cluster_offsets.get(),
+            index.total_capacity,
+            evaluator
+        );
         return evaluator;
     }
 
