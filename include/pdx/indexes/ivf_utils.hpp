@@ -226,6 +226,7 @@ struct RowIdClusterMapping {
     void Set(size_t row_id, uint32_t cluster_id, uint32_t idx_in_cluster) {
         assert(format == F && row_id >= base_row_id);
         const size_t position = row_id - base_row_id;
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         if constexpr (F == PAIRS) {
             if (position >= entries.size()) {
                 entries.resize(std::max(position + 1, entries.size() * 2), DELETED);
@@ -243,6 +244,7 @@ struct RowIdClusterMapping {
     void Delete(size_t row_id) {
         assert(format == F);
         const size_t position = row_id - base_row_id;
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         if constexpr (F == PAIRS) {
             if (row_id >= base_row_id && position < entries.size()) {
                 entries[position] = DELETED;
@@ -282,6 +284,7 @@ struct RowIdClusterMapping {
     [[nodiscard]] entry_t Get(size_t row_id) const {
         assert(format == F);
         const size_t position = row_id - base_row_id;
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         if constexpr (F == PAIRS) {
             return row_id >= base_row_id && position < entries.size() ? entries[position] : DELETED;
         } else {
@@ -294,6 +297,7 @@ struct RowIdClusterMapping {
     [[nodiscard]] bool Contains(size_t row_id) const {
         assert(format == F);
         const size_t position = row_id - base_row_id;
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         if constexpr (F == PAIRS) {
             return row_id >= base_row_id && position < entries.size() &&
                    entries[position].first != DELETED_MARKER;

@@ -1074,6 +1074,7 @@ class PDXIndex : public IPDXIndex {
     }
 
     void SetRowIdMapping(uint32_t row_id, uint32_t cluster_id, uint32_t idx_in_cluster) {
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         if (row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS) {
             row_id_cluster_mapping.Set<RowIdClusterMapping::SLOTS>(
                 row_id, cluster_id, idx_in_cluster
@@ -1086,6 +1087,7 @@ class PDXIndex : public IPDXIndex {
     }
 
     void DeleteRowIdMapping(uint32_t row_id) {
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         if (row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS) {
             row_id_cluster_mapping.Delete<RowIdClusterMapping::SLOTS>(row_id);
         } else {
@@ -1130,6 +1132,7 @@ class PDXIndex : public IPDXIndex {
             return evaluator;
         }
         const size_t* cluster_offsets = index.cluster_offsets.get();
+        // NOLINTNEXTLINE(bugprone-branch-clone)
         if (row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS) {
             FillPredicateEvaluator<RowIdClusterMapping::SLOTS>(
                 row_id_cluster_mapping,
