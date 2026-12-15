@@ -91,6 +91,58 @@ std::vector<size_t> EveryThirdId() {
     return ids;
 }
 
+// The row map of [first_row_id, first_row_id + num_rows) with the row ids of passing that fall in
+// it
+std::unique_ptr<PDX::PassingRowMap> RowMapOf(
+    const std::vector<size_t>& passing,
+    size_t first_row_id,
+    size_t num_rows
+) {
+    static skmeans::VanillaAllocator allocator;
+    auto row_map = std::make_unique<PDX::PassingRowMap>(first_row_id, num_rows, allocator);
+    for (const size_t row_id : passing) {
+        if (row_id >= first_row_id && row_id - first_row_id < num_rows) {
+            row_map->bytes[row_id - first_row_id] = 1;
+        }
+    }
+    return row_map;
+}
+
+// A cursor over the row map of filter (rows [first_row_id, first_row_id + num_rows)) against a
+// cursor over the same row ids: equal after every step
+void ExpectRowMapCursorMatchesRowIds(
+    const PDX::IPDXIndex& index,
+    const float* query,
+    const std::vector<size_t>& filter,
+    size_t first_row_id,
+    size_t num_rows
+) {
+    std::vector<size_t> passing;
+    for (const size_t row_id : filter) {
+        if (row_id >= first_row_id && row_id - first_row_id < num_rows) {
+            passing.push_back(row_id);
+        }
+    }
+    PDX::TopKHeap expected_heap;
+    PDX::TopKHeap actual_heap;
+    auto expected = index.BeginIterativeSearch(query, TestUtils::KNN, expected_heap, &passing);
+    auto actual = index.BeginIterativeSearchWithRowMap(
+        query, TestUtils::KNN, actual_heap, RowMapOf(filter, first_row_id, num_rows)
+    );
+    while (!expected->Done()) {
+        ASSERT_EQ(actual->Next(3), expected->Next(3));
+        auto expected_copy = expected_heap.heap;
+        auto actual_copy = actual_heap.heap;
+        ExpectSameResults(
+            PDX::BuildResultSetFromHeap(TestUtils::KNN, expected_copy),
+            PDX::BuildResultSetFromHeap(TestUtils::KNN, actual_copy)
+        );
+    }
+    // Only clusters without passing rows can be left
+    EXPECT_EQ(actual->Next(index.GetNumClusters()), 0u);
+    EXPECT_TRUE(actual->Done());
+}
+
 class IterativeSearchTest : public ::testing::TestWithParam<std::string> {};
 
 TEST_P(IterativeSearchTest, ChunkedExhaustiveMatchesSingleShot) {
@@ -180,6 +232,48 @@ TEST_P(IterativeSearchTest, SharedEvaluatorMatchesPassingRowIds) {
             Drain(*own_cursor, own_top_k_heap, TestUtils::KNN, 5),
             Drain(*shared_cursor, shared_top_k_heap, TestUtils::KNN, 5)
         );
+    }
+}
+
+// A cursor over a row map probes what a cursor over the same row ids probes, on an open and a
+// frozen index, with deleted rows and with clusters where no row passes.
+TEST_P(IterativeSearchTest, RowMapMatchesPassingRowIds) {
+    auto data = TestUtils::LoadTestData(D);
+    for (const bool frozen : {false, true}) {
+        auto index = TestUtils::BuildIndex(GetParam(), data.train.data(), TestUtils::N_TRAIN, D);
+        if (frozen) {
+            index->ShrinkToFit();
+        }
+        for (size_t row_id = 151; row_id < TestUtils::N_TRAIN; row_id += 151) {
+            index->Delete(row_id, /*logical_only=*/true);
+        }
+        std::vector<size_t> two_of_three;
+        for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; row_id++) {
+            if (row_id % 3 != 0) {
+                two_of_three.push_back(row_id);
+            }
+        }
+        // Cluster 0 keeps one live row, which fails the filter: its deleted rows are in the
+        // filter and must not make the cluster look like it holds a passing row
+        std::vector<size_t> every_other_cluster;
+        const auto first_cluster_row_ids = index->GetClusterRowIds(0);
+        for (size_t i = 1; i < first_cluster_row_ids.size(); i++) {
+            every_other_cluster.push_back(first_cluster_row_ids[i]);
+            index->Delete(first_cluster_row_ids[i], /*logical_only=*/true);
+        }
+        for (uint32_t cluster_id = 2; cluster_id < index->GetNumClusters(); cluster_id += 2) {
+            for (const uint32_t row_id : index->GetClusterRowIds(cluster_id)) {
+                every_other_cluster.push_back(row_id);
+            }
+        }
+        for (const auto& filter : {EveryThirdId(), two_of_three, every_other_cluster}) {
+            for (size_t q = 0; q < N_QUERIES; ++q) {
+                // The map leaves out the first and the last 100 row ids
+                ExpectRowMapCursorMatchesRowIds(
+                    *index, data.queries.data() + q * D, filter, 100, TestUtils::N_TRAIN - 200
+                );
+            }
+        }
     }
 }
 

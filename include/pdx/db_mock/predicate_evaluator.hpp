@@ -2,11 +2,26 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 
 #include "superkmeans/allocator.h"
 
 namespace PDX {
+
+// A predicate as one byte per row id of [first_row_id, first_row_id + num_rows): 1 where the row
+// passes. The caller writes bytes; a search reads them when it probes a cluster.
+struct PassingRowMap {
+    PassingRowMap(size_t first_row_id, size_t num_rows, skmeans::MemoryAllocator& allocator)
+        : bytes(skmeans::AllocateZeroedBuffer<uint8_t>(allocator, num_rows)),
+          first_row_id(first_row_id), num_rows(num_rows) {}
+
+    void Clear() { std::memset(bytes.get(), 0, num_rows); }
+
+    skmeans::AllocatedBuffer<uint8_t> bytes;
+    size_t first_row_id;
+    size_t num_rows;
+};
 
 class PredicateEvaluator {
 

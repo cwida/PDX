@@ -859,8 +859,14 @@ class PDXearch {
             }
             size_t n_probed_this_call = 0;
             for (; n_probed_this_call < n_clusters && n_probed_clusters < queued_clusters_size;
-                 ++n_probed_this_call, ++n_probed_clusters) {
-                ProbeCluster(queued_clusters[n_probed_clusters]);
+                 ++n_probed_clusters) {
+                // A skipped cluster makes the call reach one cluster further
+                if (distances_to_centroids) {
+                    EnsureClustersOrder(n_probed_clusters + 1);
+                }
+                if (ProbeCluster(queued_clusters[n_probed_clusters])) {
+                    n_probed_this_call++;
+                }
             }
             return n_probed_this_call;
         }
@@ -948,13 +954,7 @@ class PDXearch {
             using computer = DistanceComputer<DistanceMetric::L2SQ, F32>;
             const size_t num_batches = ClusterSketchQuantizer::GetNumBatches(cluster.used_capacity);
             // Under a filter only the passing lanes count, and a batch without one is not checked
-            const uint8_t* selection_vector = nullptr;
-            if constexpr (FILTERED) {
-                selection_vector =
-                    evaluator
-                        ->GetSelectionVector(cluster_id, s.pdx_data.cluster_offsets[cluster_id])
-                        .first;
-            }
+            const uint8_t* selection_vector = cluster_selection_vector;
             constexpr auto batch_may_hold_neighbor =
                 FILTERED ? computer::SketchBatchMayHoldNeighborMasked
                          : computer::SketchBatchMayHoldNeighbor;
@@ -993,19 +993,57 @@ class PDXearch {
             return !may_hold_neighbor;
         }
 
+        // Sets cluster_selection_vector and cluster_passing_tuples: from the evaluator, or
+        // gathered from the row map through the cluster's row ids
+        void SetClusterSelectionVector(uint32_t cluster_id, const cluster_t& cluster) {
+            const size_t cluster_offset = searcher->pdx_data.cluster_offsets[cluster_id];
+            if (!row_map) {
+                std::tie(cluster_selection_vector, cluster_passing_tuples) =
+                    evaluator->GetSelectionVector(cluster_id, cluster_offset);
+                return;
+            }
+            const uint32_t* row_ids =
+                slot_row_ids ? slot_row_ids + cluster_offset : cluster.indices.get();
+            const uint8_t* map = row_map->bytes.get();
+            const size_t first_row_id = row_map->first_row_id;
+            const size_t num_rows = row_map->num_rows;
+            uint8_t* selection_vector = gathered_selection.get();
+            uint32_t num_passing = 0;
+            for (size_t i = 0; i < cluster.used_capacity; i++) {
+                const size_t position = row_ids[i] - first_row_id;
+                const uint8_t passes = position < num_rows ? map[position] : 0;
+                selection_vector[i] = passes;
+                num_passing += passes;
+            }
+            // A tombstoned slot keeps its old row id
+            for (const uint32_t position : cluster.tombstones) {
+                num_passing -= selection_vector[position];
+                selection_vector[position] = 0;
+            }
+            cluster_selection_vector = selection_vector;
+            cluster_passing_tuples = num_passing;
+        }
+
         // A cluster without data (LoadResidentDataFromStream) comes from the cluster source: its
         // row ids, then its PDX data with the stride of the embeddings it was saved with.
-        void ProbeCluster(uint32_t cluster_id) {
+        // Returns false for a cluster that is skipped because none of its rows passes.
+        bool ProbeCluster(uint32_t cluster_id) {
             PDXearch& s = *searcher;
             const cluster_t& cluster = s.pdx_data.clusters[cluster_id];
+            if constexpr (FILTERED) {
+                SetClusterSelectionVector(cluster_id, cluster);
+                if (cluster_passing_tuples == 0) {
+                    return false;
+                }
+            }
             if (SketchProvesClusterCannotChangeHeap(cluster_id, cluster)) {
-                return;
+                return true;
             }
             if (cluster.data) {
                 ProbeClusterData(
                     cluster_id, cluster.data.get(), cluster.indices.get(), cluster.max_capacity
                 );
-                return;
+                return true;
             }
             const char* cluster_bytes = s.cluster_source->Acquire(cluster_id);
             const auto* indices = reinterpret_cast<const uint32_t*>(cluster_bytes);
@@ -1014,6 +1052,7 @@ class PDXearch {
             );
             ProbeClusterData(cluster_id, data, indices, cluster.used_capacity);
             s.cluster_source->Release(cluster_id);
+            return true;
         }
 
         void ProbeClusterData(
@@ -1025,15 +1064,8 @@ class PDXearch {
             PDXearch& s = *searcher;
             cluster_t& cluster = s.pdx_data.clusters[cluster_id];
             cluster.n_accessed.fetch_add(1, std::memory_order_relaxed);
-            uint8_t* selection_vector = nullptr;
-            uint32_t passing_tuples = 0;
-            if constexpr (FILTERED) {
-                auto selection = evaluator->GetSelectionVector(
-                    cluster_id, s.pdx_data.cluster_offsets[cluster_id]
-                );
-                selection_vector = selection.first;
-                passing_tuples = selection.second;
-            }
+            uint8_t* selection_vector = cluster_selection_vector;
+            const uint32_t passing_tuples = cluster_passing_tuples;
             if constexpr (Q == SAQ) {
                 // With few passing rows the first clusters take the pruning kernels too, at the
                 // +inf threshold of a heap that holds fewer than k
@@ -1167,6 +1199,16 @@ class PDXearch {
         const PredicateEvaluator* evaluator;
         // To keep the evaluator alive as long as the cursor is alive
         std::unique_ptr<PredicateEvaluator> owned_evaluator;
+        // Instead of an evaluator: the selection of a cluster is gathered from the row map when
+        // the cluster is probed
+        std::unique_ptr<PassingRowMap> row_map;
+        // The row id at every slot of the index (RowIdClusterMapping::slot_row_ids), or nullptr:
+        // then the clusters' own row ids are read
+        const uint32_t* slot_row_ids = nullptr;
+        std::unique_ptr<uint8_t[]> gathered_selection;
+        // The selection vector and passing count of the cluster being probed
+        uint8_t* cluster_selection_vector = nullptr;
+        uint32_t cluster_passing_tuples = 0;
         std::unique_ptr<float[]> query;
         std::unique_ptr<quantized_embedding_t[]> quantized_query;
         const quantized_embedding_t* prepared_query = nullptr;
@@ -1223,6 +1265,35 @@ class PDXearch {
         assert(evaluator);
         IterativeSearch<true> search_cursor(*this, k, top_k_heap, evaluator.get());
         search_cursor.owned_evaluator = std::move(evaluator);
+        InitializeSearchCursor(
+            search_cursor,
+            raw_query,
+            is_query_transformed,
+            pdx_data.num_clusters,
+            clusters_access_order,
+            ranking_query,
+            sketch_query_table
+        );
+        return search_cursor;
+    }
+
+    // Filtered by a row map, which is read as clusters are probed. slot_row_ids: the mapping's
+    // RowIdClusterMapping::slot_row_ids (nullptr: every cluster has its row ids in memory).
+    [[nodiscard]] IterativeSearch<true> BeginFilteredIterativeSearch(
+        const float* PDX_RESTRICT raw_query,
+        uint32_t k,
+        std::unique_ptr<PassingRowMap> row_map,
+        const uint32_t* slot_row_ids,
+        TopKHeap& top_k_heap,
+        bool is_query_transformed = false,
+        const uint32_t* clusters_access_order = nullptr,
+        const CentroidRankingQuery* ranking_query = nullptr,
+        const ClusterSketchQueryTable* sketch_query_table = nullptr
+    ) {
+        assert(row_map);
+        IterativeSearch<true> search_cursor(*this, k, top_k_heap, nullptr);
+        search_cursor.row_map = std::move(row_map);
+        search_cursor.slot_row_ids = slot_row_ids;
         InitializeSearchCursor(
             search_cursor,
             raw_query,
@@ -1410,7 +1481,9 @@ class PDXearch {
                 continue;
             }
             if constexpr (FILTERED) {
-                if (search_cursor.evaluator->n_passing_tuples[cluster_id] == 0) {
+                // A row map has no counts yet: its empty clusters are skipped when reached
+                if (search_cursor.evaluator != nullptr &&
+                    search_cursor.evaluator->n_passing_tuples[cluster_id] == 0) {
                     continue;
                 }
             }
@@ -1424,6 +1497,9 @@ class PDXearch {
         }
         search_cursor.pruning_distances.reset(new distance_t[buffer_size]);
         search_cursor.pruning_positions.reset(new uint32_t[buffer_size]);
+        if (search_cursor.row_map) {
+            search_cursor.gathered_selection.reset(new uint8_t[buffer_size]());
+        }
     }
 
   public:
