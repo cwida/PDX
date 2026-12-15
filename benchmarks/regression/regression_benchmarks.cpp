@@ -15,6 +15,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -42,6 +43,13 @@ constexpr char GROUND_TRUTH_MAGIC[4] = {'P', 'D', 'X', 'G'};
 constexpr uint32_t GROUND_TRUTH_VERSION = 1;
 constexpr const char* SELECTIVITY_LABELS[] = {"0.1%", "1%", "10%", "50%", "90%", "99%"};
 constexpr float SELECTIVITIES[] = {0.001f, 0.01f, 0.1f, 0.5f, 0.9f, 0.99f};
+
+// The predicate evaluator runs on synthetic rows: only the row id mapping matters to it
+constexpr size_t PREDICATE_D = 32;
+constexpr size_t PREDICATE_ROW_COUNTS[] = {122880, 1000000};
+constexpr size_t PREDICATE_ROWS_PER_CLUSTER = 256;
+constexpr int PREDICATE_PASSING_PERCENTS[] = {1, 10, 50, 75, 90, 99};
+constexpr size_t PREDICATE_PASSING_ROWS_PER_RUN = 200000000;
 
 constexpr const char* PRIMITIVES = "primitives";
 
@@ -343,6 +351,36 @@ Result Rotation(const Context& context, const size_t d, const size_t n_repeats) 
     return {seconds, norm_sq};
 }
 
+std::filesystem::path PredicateIndexPath(const Context& context, const size_t n_rows) {
+    return context.prepared_dir / ("predicate_" + std::to_string(n_rows) + ".pdx");
+}
+
+// frozen: after ShrinkToFit, as an index that stopped receiving appends
+Result PredicateEvaluator(
+    const Context& context,
+    const size_t n_rows,
+    const bool frozen,
+    const int passing_percent
+) {
+    const Index index = PDX::LoadPDXIndex(PredicateIndexPath(context, n_rows).string());
+    if (frozen) {
+        index->ShrinkToFit();
+    }
+    std::vector<size_t> passing_row_ids(n_rows);
+    std::iota(passing_row_ids.begin(), passing_row_ids.end(), 0);
+    std::mt19937 rng(SEED);
+    std::shuffle(passing_row_ids.begin(), passing_row_ids.end(), rng);
+    passing_row_ids.resize(n_rows * passing_percent / 100);
+    std::sort(passing_row_ids.begin(), passing_row_ids.end());
+    const size_t n_repeats = PREDICATE_PASSING_ROWS_PER_RUN / passing_row_ids.size();
+    size_t n_passing = 0;
+    const auto start = Clock::now();
+    for (size_t i = 0; i < n_repeats; ++i) {
+        n_passing += index->CreateSharedPredicateEvaluator(passing_row_ids)->total_passing_tuples;
+    }
+    return {SecondsSince(start), static_cast<double>(n_passing)};
+}
+
 struct Benchmark {
     std::string name;
     std::string group;
@@ -401,6 +439,20 @@ std::vector<Benchmark> MakeBenchmarks() {
              }}
         );
     }
+    for (const size_t n_rows : PREDICATE_ROW_COUNTS) {
+        for (const bool frozen : {false, true}) {
+            for (const int percent : PREDICATE_PASSING_PERCENTS) {
+                benchmarks.push_back(
+                    {"predicate_evaluator/" + std::to_string(n_rows) +
+                         (frozen ? "/frozen/" : "/open/") + std::to_string(percent) + "%",
+                     PRIMITIVES,
+                     [n_rows, frozen, percent](const Context& context) {
+                         return PredicateEvaluator(context, n_rows, frozen, percent);
+                     }}
+                );
+            }
+        }
+    }
     return benchmarks;
 }
 
@@ -411,6 +463,21 @@ void Prepare(const Context& context) {
         Index index = type.make(MakeConfig(context.n_threads));
         index->BuildIndex(data.data(), N_BASE);
         index->Save(PreparedPath(context, type).string());
+    }
+    for (const size_t n_rows : PREDICATE_ROW_COUNTS) {
+        std::mt19937 rng(SEED);
+        std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+        std::vector<float> rows(n_rows * PREDICATE_D);
+        for (float& value : rows) {
+            value = distribution(rng);
+        }
+        PDX::PDXIndexConfig config = MakeConfig(context.n_threads);
+        config.num_dimensions = static_cast<uint32_t>(PREDICATE_D);
+        config.num_clusters = static_cast<uint32_t>(n_rows / PREDICATE_ROWS_PER_CLUSTER);
+        config.kmeans_iters = 2;
+        PDX::PDXIndexF32 index(config);
+        index.BuildIndex(rows.data(), n_rows);
+        index.Save(PredicateIndexPath(context, n_rows).string());
     }
 }
 
