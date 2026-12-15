@@ -95,34 +95,6 @@ TEST(RowIdMapping, BothFormatsRoundTripThroughAStream) {
     }
 }
 
-TEST(RowIdMapping, FrozenMappingKnowsTheRowAtEverySlot) {
-    constexpr uint32_t NONE = PDX::DELETED_MARKER;
-    Mapping mapping = MakeMapping();
-    ASSERT_TRUE(mapping.Freeze(CLUSTER_OFFSETS.data(), 3, TOTAL_CAPACITY));
-    // One entry per slot, then the entry of the deleted slot
-    EXPECT_EQ(
-        mapping.slot_row_ids,
-        (std::vector<uint32_t>{NONE, 101, NONE, 105, 102, 106, 100, NONE, 104, NONE})
-    );
-
-    // A live row, an already deleted one and one the mapping never held
-    mapping.Delete<Mapping::SLOTS>(105);
-    mapping.Delete<Mapping::SLOTS>(DELETED_ROW_ID);
-    mapping.Delete<Mapping::SLOTS>(BASE_ROW_ID + 500);
-    // As a compaction does: row 104 moves from the last slot of cluster 2 to its middle one
-    mapping.Set<Mapping::SLOTS>(104, 2, 1);
-    const std::vector<uint32_t> expected = {NONE, 101, NONE, NONE, 102, 106, 100, 104, NONE, NONE};
-    EXPECT_EQ(mapping.slot_row_ids, expected);
-
-    std::stringstream stream;
-    mapping.Save(stream);
-    Mapping loaded;
-    loaded.base_row_id = BASE_ROW_ID;
-    PDX::StreamReader reader{stream};
-    loaded.Load(reader);
-    EXPECT_EQ(loaded.slot_row_ids, expected);
-}
-
 constexpr size_t D = 128;
 
 PDX::PDXIndexConfig MakeConfig(const bool expect_appends) {

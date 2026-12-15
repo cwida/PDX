@@ -200,46 +200,6 @@ TYPED_TEST(ClusterSketchTest, FilteredSearchesSkipClustersAndKeepTheTopK) {
     ExpectSketchCheckSkipsWithoutChangingResults(index, data.queries.data(), &passing_row_ids);
 }
 
-// The check bounds the same rows when the filter is a row map: its search skips the same clusters
-// and returns the same rows as the search over the row ids
-TYPED_TEST(ClusterSketchTest, RowMapSearchesCheckTheSameSketchLanes) {
-    constexpr size_t PASSING_ROW_ID_STRIDE = 20;
-    const auto data = TestUtils::LoadTestData(D);
-    TypeParam index(SketchConfig());
-    index.BuildIndex(data.train.data(), TestUtils::N_TRAIN);
-    index.SetClusterSketchCheck(PDX::ClusterSketchCheck::ALWAYS);
-    skmeans::VanillaAllocator allocator;
-    std::vector<size_t> passing_row_ids;
-    for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; row_id += PASSING_ROW_ID_STRIDE) {
-        passing_row_ids.push_back(row_id);
-    }
-    for (size_t q = 0; q < NUM_QUERIES; ++q) {
-        const float* query = data.queries.data() + q * D;
-        PDX::TopKHeap expected_heap;
-        size_t accessed_before = index.GetNumVectorsAccessed();
-        index.BeginIterativeSearch(query, TestUtils::KNN, expected_heap, &passing_row_ids)
-            ->Next(N_PROBE);
-        const size_t expected_accessed = index.GetNumVectorsAccessed() - accessed_before;
-
-        auto row_map = std::make_unique<PDX::PassingRowMap>(0, TestUtils::N_TRAIN, allocator);
-        for (const size_t row_id : passing_row_ids) {
-            row_map->bytes[row_id] = 1;
-        }
-        PDX::TopKHeap actual_heap;
-        accessed_before = index.GetNumVectorsAccessed();
-        index
-            .BeginIterativeSearchWithRowMap(query, TestUtils::KNN, actual_heap, std::move(row_map))
-            ->Next(N_PROBE);
-        EXPECT_EQ(index.GetNumVectorsAccessed() - accessed_before, expected_accessed);
-        const auto expected = PDX::BuildResultSetFromHeap(TestUtils::KNN, expected_heap.heap);
-        const auto actual = PDX::BuildResultSetFromHeap(TestUtils::KNN, actual_heap.heap);
-        ASSERT_EQ(expected.size(), actual.size()) << "query " << q;
-        for (size_t i = 0; i < expected.size(); ++i) {
-            EXPECT_EQ(expected[i].index, actual[i].index) << "query " << q;
-        }
-    }
-}
-
 // Every saved sketch lane is expected_sketch_row of the row in its slot, and the free lanes are
 // cleared. The index holds every row but those with an id divisible by 3.
 void ExpectSketchesFollowTheirRows(

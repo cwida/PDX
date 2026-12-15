@@ -321,49 +321,6 @@ class SavedStreamClusterSource : public PDX::IClusterSource {
     size_t cluster_data_start = 0;
 };
 
-// Filters the rows of every other cluster. The paged index's row map search returns what the
-// loaded index's id list search returns, and acquires only the clusters that hold a passing row.
-void ExpectRowMapSearchSkipsEmptyClusters(
-    const PDX::IPDXIndex& index,
-    const PDX::IPDXIndex& paged,
-    const SavedStreamClusterSource& source,
-    const float* queries,
-    size_t d
-) {
-    static skmeans::VanillaAllocator allocator;
-    std::vector<size_t> passing;
-    size_t num_passing_clusters = 0;
-    for (uint32_t cluster_id = 0; cluster_id < index.GetNumClusters(); cluster_id += 2) {
-        const auto row_ids = index.GetClusterRowIds(cluster_id);
-        passing.insert(passing.end(), row_ids.begin(), row_ids.end());
-        num_passing_clusters += row_ids.empty() ? 0 : 1;
-    }
-    for (size_t q = 0; q < 20; ++q) {
-        PDX::TopKHeap expected_heap;
-        auto expected =
-            index.BeginIterativeSearch(queries + q * d, TestUtils::KNN, expected_heap, &passing);
-        expected->Next(expected->ClustersRemaining());
-        auto row_map = std::make_unique<PDX::PassingRowMap>(0, TestUtils::N_TRAIN, allocator);
-        for (const size_t row_id : passing) {
-            row_map->bytes[row_id] = 1;
-        }
-        const size_t num_acquired_before = source.num_acquired;
-        PDX::TopKHeap actual_heap;
-        auto actual = paged.BeginIterativeSearchWithRowMap(
-            queries + q * d, TestUtils::KNN, actual_heap, std::move(row_map)
-        );
-        actual->Next(paged.GetNumClusters());
-        EXPECT_EQ(source.num_acquired - num_acquired_before, num_passing_clusters);
-        const auto expected_results =
-            PDX::BuildResultSetFromHeap(TestUtils::KNN, expected_heap.heap);
-        const auto actual_results = PDX::BuildResultSetFromHeap(TestUtils::KNN, actual_heap.heap);
-        ASSERT_EQ(expected_results.size(), actual_results.size()) << "query " << q;
-        for (size_t i = 0; i < expected_results.size(); ++i) {
-            EXPECT_EQ(expected_results[i].index, actual_results[i].index) << "query " << q;
-        }
-    }
-}
-
 // Without its clusters' data, the index searches them through the cluster source, also after
 // deletes
 TEST_P(StreamSerializationTest, ResidentDataLoadSearchesThroughTheClusterSource) {
@@ -418,37 +375,6 @@ TEST_P(StreamSerializationTest, ResidentDataLoadSearchesThroughTheClusterSource)
     EXPECT_TRUE(source.acquired_clusters.empty());
     if (pages_clusters) {
         EXPECT_LT(loaded->GetInMemorySizeInBytes(), index->GetInMemorySizeInBytes() / 2);
-    }
-}
-
-// A row map search on a paged index reads the row ids it keeps in memory. An open (pairs) mapping
-// keeps none: its search falls back to the id list.
-TEST_P(StreamSerializationTest, RowMapSearchOnAPagedIndexMatchesTheLoadedOne) {
-    const std::string& index_type = GetParam();
-    if (index_type.rfind("pdx_tree", 0) == 0 || index_type == "flat") {
-        GTEST_SKIP() << "Only PDXIndex pages its clusters";
-    }
-    const size_t d = 128;
-    auto data = TestUtils::LoadTestData(d);
-    for (const bool expect_appends : {false, true}) {
-        const PDX::PDXIndexConfig config{
-            .num_dimensions = static_cast<uint32_t>(d),
-            .seed = TestUtils::SEED,
-            .normalize = true,
-            .sampling_fraction = 1.0f,
-            .expect_appends = expect_appends,
-        };
-        auto shared_rotation =
-            MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
-        PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
-        auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
-        index->BuildIndex(data.train.data(), TestUtils::N_TRAIN);
-        std::stringstream stream;
-        index->SaveToStream(stream);
-        SavedStreamClusterSource source(stream.str());
-        auto loaded = PDX::LoadPDXIndexFromStream(stream, pruner, &source);
-        source.Attach(*loaded, static_cast<size_t>(stream.tellg()));
-        ExpectRowMapSearchSkipsEmptyClusters(*index, *loaded, source, data.queries.data(), d);
     }
 }
 

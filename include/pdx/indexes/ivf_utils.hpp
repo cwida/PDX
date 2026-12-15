@@ -236,13 +236,7 @@ struct RowIdClusterMapping {
             if (position >= slots.size()) {
                 slots.resize(std::max(position + 1, slots.size() * 2), DeletedSlot());
             }
-            const uint32_t old_slot = slots[position];
-            // Unless another row already took the old slot
-            if (slot_row_ids[old_slot] == row_id) {
-                slot_row_ids[old_slot] = DELETED_MARKER;
-            }
             slots[position] = slot_offsets[cluster_id] + idx_in_cluster;
-            slot_row_ids[slots[position]] = static_cast<uint32_t>(row_id);
         }
     }
 
@@ -257,7 +251,6 @@ struct RowIdClusterMapping {
             }
         } else {
             if (row_id >= base_row_id && position < slots.size()) {
-                slot_row_ids[slots[position]] = DELETED_MARKER;
                 slots[position] = DeletedSlot();
             }
         }
@@ -284,18 +277,6 @@ struct RowIdClusterMapping {
                 cluster_id++;
             }
             slot_block_clusters[block] = cluster_id;
-        }
-    }
-
-    // Slots without a live row keep DELETED_MARKER. One more entry, at the deleted slot, takes the
-    // writes for rows that are not in the index.
-    void BuildSlotRowIds() {
-        const uint32_t deleted_slot = DeletedSlot();
-        slot_row_ids.assign(static_cast<size_t>(deleted_slot) + 1, DELETED_MARKER);
-        for (size_t position = 0; position < slots.size(); position++) {
-            if (slots[position] != deleted_slot) {
-                slot_row_ids[slots[position]] = static_cast<uint32_t>(base_row_id + position);
-            }
         }
     }
 
@@ -428,7 +409,6 @@ struct RowIdClusterMapping {
         std::vector<uint32_t>().swap(slots);
         std::vector<uint32_t>().swap(slot_offsets);
         std::vector<uint32_t>().swap(slot_block_clusters);
-        std::vector<uint32_t>().swap(slot_row_ids);
         format = PAIRS;
         entries.assign(size, DELETED);
         for (uint32_t c = 0; c < num_clusters; c++) {
@@ -456,7 +436,6 @@ struct RowIdClusterMapping {
                                   : slot_offsets[entry.first] + entry.second;
         }
         std::vector<entry_t>().swap(entries);
-        BuildSlotRowIds();
         format = SLOTS;
         return true;
     }
@@ -471,7 +450,6 @@ struct RowIdClusterMapping {
         std::vector<uint32_t>().swap(slots);
         std::vector<uint32_t>().swap(slot_offsets);
         std::vector<uint32_t>().swap(slot_block_clusters);
-        std::vector<uint32_t>().swap(slot_row_ids);
         format = PAIRS;
     }
 
@@ -519,7 +497,6 @@ struct RowIdClusterMapping {
             slot_offsets.resize(static_cast<size_t>(ReadValue<uint64_t>(reader)));
             reader.Read(slot_offsets.data(), slot_offsets.size() * sizeof(uint32_t));
             BuildSlotBlockClusters();
-            BuildSlotRowIds();
             return;
         }
         entries.resize(static_cast<size_t>(ReadValue<uint64_t>(reader)));
@@ -527,9 +504,8 @@ struct RowIdClusterMapping {
     }
 
     [[nodiscard]] size_t SizeInBytes() const {
-        return entries.size() * sizeof(entry_t) + (slots.size() + slot_offsets.size() +
-                                                   slot_block_clusters.size() + slot_row_ids.size()
-                                                  ) * sizeof(uint32_t);
+        return entries.size() * sizeof(entry_t) +
+               (slots.size() + slot_offsets.size() + slot_block_clusters.size()) * sizeof(uint32_t);
     }
 
     RowIdMappingFormat format = RowIdMappingFormat::PAIRS;
@@ -543,9 +519,6 @@ struct RowIdClusterMapping {
     // SLOTS: the cluster of the first slot of every block of slots, to find a slot's cluster
     // without a search. Derived from slot_offsets (not saved).
     std::vector<uint32_t> slot_block_clusters;
-    // SLOTS: the row id at every slot, the inverse of slots, so that a cluster's row ids are known
-    // without its data. Derived (not saved).
-    std::vector<uint32_t> slot_row_ids;
     static constexpr uint32_t SLOT_BLOCK_SHIFT = 6; // blocks of 2^6
     // Obtaining the per cluster count of passing tuples is not trivial
     // If there fewer than (1/32)% pass: do per-row lookups (MarkAndCountPassingRows)

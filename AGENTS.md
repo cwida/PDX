@@ -142,8 +142,7 @@ choice. Suggest an update when a rule here or a comment has gone stale.
   pre-built object as a defaulted last parameter (`CentroidRankingQuery`, `ClusterSketchQueryTable`); null means the
   index builds its own. A new query-side transform that depends only on the transformed query follows that shape.
 - Filters arrive as an id list (`PredicateEvaluator`; for many queries `CreateSharedPredicateEvaluator`, which
-  outlives their cursors) or as a `PassingRowMap` (`BeginIterativeSearchWithRowMap`, for filters most rows pass). Both
-  probe the same clusters with the same selections; a cluster without a passing row doesn't count in `Next(n)`.
+  outlives their cursors). A cluster without a passing row is never queued, so it doesn't count in `Next(n)`.
 - The marking loops (`MarkPassingRows`, ...) take their pointers without `PDX_RESTRICT`: with it, clang vectorizes
   them into slower gathers.
 - n_probe and the `ClusterSketchCheck` are searcher settings: not serialized, reset by every build and load.

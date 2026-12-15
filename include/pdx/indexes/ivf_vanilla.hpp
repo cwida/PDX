@@ -132,35 +132,6 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) const = 0;
-    // BeginIterativeSearch filtered by a row map, which the cursor keeps. Here: searched as the
-    // id list of its passing rows.
-    virtual std::unique_ptr<IIterativeSearch> BeginIterativeSearchWithRowMap(
-        const float* query_embedding,
-        uint32_t knn,
-        TopKHeap& top_k_heap,
-        std::unique_ptr<PassingRowMap> row_map,
-        bool is_query_transformed = false,
-        const std::vector<uint32_t>* clusters_access_order = nullptr,
-        const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
-    ) const {
-        std::vector<size_t> passing_row_ids;
-        for (size_t position = 0; position < row_map->num_rows; position++) {
-            if (row_map->bytes[position]) {
-                passing_row_ids.push_back(row_map->first_row_id + position);
-            }
-        }
-        return BeginIterativeSearch(
-            query_embedding,
-            knn,
-            top_k_heap,
-            &passing_row_ids,
-            is_query_transformed,
-            clusters_access_order,
-            ranking_query,
-            sketch_query_table
-        );
-    }
     // Writes the embeddings of row_ids as the index stores them (normalized and rotated; u8
     // dequantized), row-major into out (row_ids.size() x num_dimensions), in the order of row_ids.
     // Every row id must be in the index.
@@ -477,46 +448,6 @@ class PDXIndex : public IPDXIndex {
                 query_embedding,
                 knn,
                 evaluator,
-                top_k_heap,
-                is_query_transformed,
-                clusters_access_order ? clusters_access_order->data() : nullptr,
-                ranking_query,
-                sketch_query_table
-            )
-        );
-    }
-
-    // The row map is read as clusters are probed, through row ids that are in memory: the frozen
-    // mapping's slot_row_ids, or the clusters' own when the index is not paged.
-    std::unique_ptr<IIterativeSearch> BeginIterativeSearchWithRowMap(
-        const float* query_embedding,
-        uint32_t knn,
-        TopKHeap& top_k_heap,
-        std::unique_ptr<PassingRowMap> row_map,
-        bool is_query_transformed = false,
-        const std::vector<uint32_t>* clusters_access_order = nullptr,
-        const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
-    ) const override {
-        const bool is_frozen = row_id_cluster_mapping.format == RowIdClusterMapping::SLOTS;
-        if (!is_frozen && searcher->cluster_source) {
-            return IPDXIndex::BeginIterativeSearchWithRowMap(
-                query_embedding,
-                knn,
-                top_k_heap,
-                std::move(row_map),
-                is_query_transformed,
-                clusters_access_order,
-                ranking_query,
-                sketch_query_table
-            );
-        }
-        return std::make_unique<typename PDXearch<Q>::template IterativeSearch<true>>(
-            searcher->BeginFilteredIterativeSearch(
-                query_embedding,
-                knn,
-                std::move(row_map),
-                is_frozen ? row_id_cluster_mapping.slot_row_ids.data() : nullptr,
                 top_k_heap,
                 is_query_transformed,
                 clusters_access_order ? clusters_access_order->data() : nullptr,
