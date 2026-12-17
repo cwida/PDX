@@ -7,7 +7,7 @@ np.random.seed(42)
 
 """
 PDXearch with a single-level IVF index over SAQ codes: PCA-segmented quantization at 3 bits per dimension
-(fp16 factors included), about 2.4x smaller than 8-bit scalar quantization.
+(plus a few bytes of factors per row), about 2.4x smaller than 8-bit scalar quantization.
 Recall is controlled with nprobe parameter.
 Download the .hdf5 data here: https://drive.google.com/drive/folders/1f76UCrU52N2wToGMFg9ir1MY8ZocrN34?usp=sharing
 """

@@ -33,13 +33,13 @@ struct SAQSegment {
 //
 //   chunk     0 (head)   1          2          3        4        5
 //   width     8          3          3          1        1        1
-//            [ 64 B     ][ 24 B    ][ 24 B    ][ 8 B   ][ 8 B   ][ 8 B   ][ r0 r1 r2 |r| ]
-//   offset    0          64         88         112      120      128      136            144
-//            \________________________ records ______________________/ \__ fp16 factors _/
+//            [ 64 B     ][ 24 B    ][ 24 B    ][ 8 B   ][ 8 B   ][ 8 B   ][ f_add ][ r0 r1 r2 ]
+//   offset    0          64         88         112      120      128      136      140        146
+//            \________________________ records ______________________/   fp32    \_ fp16 ___/
 //
-// chunk_record_offsets = {0, 64, 88, 112, 120, 128, 136}. The factors are each segment's rescale,
-// then the residual's norm: not its square, which fp16 holds only up to |r| = 256. |r| itself must
-// stay below 65,504. A chunk's record holds its 64 levels in 8 * width bytes
+// chunk_record_offsets = {0, 64, 88, 112, 120, 128, 136}. f_add, the additive factor, is the part
+// of the row's distance estimate that does not depend on the query (see EncodeEmbedding); r0 to r2
+// are the segments' rescales. A chunk's record holds its 64 levels in 8 * width bytes
 // (ScalarComputer<L2SQ, SAQ>::PackRecord): as they are at 8 bits, else split into parts of 4, 2 and
 // 1 bits, low bits first. For example, width 3 = 2 + 1:
 //
@@ -77,9 +77,14 @@ struct SAQModel {
 
     SAQModel& operator=(const SAQModel& other) { return *this = SAQModel(other); }
 
-    // The chunks' records, then the segments' rescales and the residual's norm in fp16
+    // Byte offsets in an encoded embedding. In a cluster, each part is a section of stride slots
+    // that starts at stride times its offset here
+    size_t GetAdditiveFactorOffset() const { return chunk_record_offsets[num_chunks]; }
+    size_t GetRescalesOffset() const { return GetAdditiveFactorOffset() + sizeof(float); }
+
+    // The chunks' records, then the additive factor in fp32 and the segments' rescales in fp16
     size_t GetEncodedEmbeddingSize() const {
-        return chunk_record_offsets[num_chunks] + sizeof(uint16_t) * (num_segments + 1);
+        return GetRescalesOffset() + sizeof(uint16_t) * num_segments;
     }
 
     // An 8-bit head chunk is kept in the PDX U8 layout for the head kernels; at any other width it
@@ -271,19 +276,29 @@ class SAQQuantizer : public Quantizer {
         return fit;
     }
 
+    // Encodes the residual r to leaf_centroid (the centroid of the row's leaf), or to the mean when
+    // null. With v the residual as the scan decodes it, the additive factor is
+    // |r|^2 + 2 <leaf_centroid - mean, v> (RaBitQ-Library's f_add). A query q's estimate is then
+    // |q - leaf_centroid|^2 + additive factor - 2 <q - mean, v>: only the first term is per leaf,
+    // so the scan needs the query around the mean alone
     void EncodeEmbedding(
         const float* PDX_RESTRICT embedding,
         const SAQModel& model,
         uint8_t* PDX_RESTRICT encoded,
-        SAQEncodingScratch& scratch
+        SAQEncodingScratch& scratch,
+        const float* PDX_RESTRICT leaf_centroid = nullptr
     ) const {
         using computer = DistanceComputer<DistanceMetric::L2SQ, SAQ>;
+        const float* mean = model.rotated_mean.get();
         float* residual = scratch.residual.get();
-        const float squared_norm = computer::ComputeResidual(
-            embedding, model.rotated_mean.get(), model.num_dimensions, residual
+        float additive_factor = computer::ComputeResidual(
+            embedding,
+            leaf_centroid != nullptr ? leaf_centroid : mean,
+            model.num_dimensions,
+            residual
         );
         uint8_t* levels = scratch.levels_by_chunk.get();
-        uint8_t* factors = encoded + model.chunk_record_offsets[model.num_chunks];
+        uint8_t* rescales = encoded + model.GetRescalesOffset();
         for (uint32_t segment_idx = 0; segment_idx < model.num_segments; ++segment_idx) {
             const SAQSegment& segment = model.segments[segment_idx];
             const float rescale = computer::EncodeSegment(
@@ -293,9 +308,23 @@ class SAQQuantizer : public Quantizer {
                 segment.scale,
                 levels + segment.start
             );
-            WriteHalf(rescale, factors + segment_idx * sizeof(uint16_t));
+            WriteHalf(rescale, rescales + segment_idx * sizeof(uint16_t));
+            if (leaf_centroid != nullptr) {
+                // v = stored rescale * (level - center)
+                const float code_center = 0.5f * static_cast<float>((1u << segment.width) - 1);
+                float dot = 0.0f;
+                // TODO(high, @lkuffo): Check if this auto-vectorizes efficiently
+                PDX_VECTORIZE_LOOP
+                for (uint32_t j = segment.start; j < segment.end; ++j) {
+                    dot += (leaf_centroid[j] - mean[j]) *
+                           (static_cast<float>(levels[j]) - code_center);
+                }
+                additive_factor += 2.0f * ReadHalf(rescales + segment_idx * sizeof(uint16_t)) * dot;
+            }
         }
-        WriteHalf(std::sqrt(squared_norm), factors + model.num_segments * sizeof(uint16_t));
+        std::memcpy(
+            encoded + model.GetAdditiveFactorOffset(), &additive_factor, sizeof(additive_factor)
+        );
         for (uint32_t chunk_idx = 0; chunk_idx < model.num_chunks; ++chunk_idx) {
             computer::PackRecord(
                 levels + static_cast<size_t>(chunk_idx) * SAQ_CHUNK_SIZE,
@@ -305,21 +334,24 @@ class SAQQuantizer : public Quantizer {
         }
     }
 
+    // The embedding from its code: leaf_centroid (the mean when null) plus the decoded residual
     void DecodeEmbedding(
         const uint8_t* PDX_RESTRICT encoded,
         const SAQModel& model,
-        float* PDX_RESTRICT out
+        float* PDX_RESTRICT out,
+        const float* PDX_RESTRICT leaf_centroid = nullptr
     ) const {
         using computer = DistanceComputer<DistanceMetric::L2SQ, SAQ>;
-        const uint8_t* factors = encoded + model.chunk_record_offsets[model.num_chunks];
+        const uint8_t* rescales = encoded + model.GetRescalesOffset();
+        const float* base = leaf_centroid != nullptr ? leaf_centroid : model.rotated_mean.get();
         for (uint32_t chunk_idx = 0; chunk_idx < model.num_chunks; ++chunk_idx) {
             const uint32_t first_dimension = chunk_idx * SAQ_CHUNK_SIZE;
             computer::DecodeRecord(
                 encoded + model.chunk_record_offsets[chunk_idx],
                 model.chunk_widths[chunk_idx],
-                ReadHalf(factors + model.chunk_segments[chunk_idx] * sizeof(uint16_t)),
+                ReadHalf(rescales + model.chunk_segments[chunk_idx] * sizeof(uint16_t)),
                 model.chunk_code_centers[chunk_idx],
-                model.rotated_mean.get() + first_dimension,
+                base + first_dimension,
                 std::min(SAQ_CHUNK_SIZE, model.num_dimensions - first_dimension),
                 out + first_dimension
             );
@@ -334,7 +366,6 @@ class SAQQuantizer : public Quantizer {
     static constexpr double SCALE_SEARCH_EXTRA_LEVELS = 10.0;
     static constexpr size_t KAPPA_NUM_VECTORS = 3000;
     static constexpr size_t KAPPA_NUM_DIMENSIONS = 128;
-    static constexpr double FACTOR_BITS = 16;
     static constexpr double PLAN_BIT_UNIT = 8;
     static constexpr size_t COVARIANCE_BLOCK_ROWS = 256;
 
@@ -620,9 +651,9 @@ class SAQQuantizer : public Quantizer {
         for (uint32_t i = 0; i < d; ++i) {
             cumulative_energy[i + 1] = cumulative_energy[i] + eigenvalues[i];
         }
+        // The budget holds the codes only: the factors are on top
         const int max_units =
-            static_cast<int>(static_cast<double>(bits_per_dimension) * d - FACTOR_BITS) /
-            static_cast<int>(PLAN_BIT_UNIT);
+            static_cast<int>(bits_per_dimension * d) / static_cast<int>(PLAN_BIT_UNIT);
         const size_t table_size = num_cuts * (max_units + 1);
         const double infinity = std::numeric_limits<double>::infinity();
         std::unique_ptr<double[]> best(new double[table_size]);
@@ -656,11 +687,10 @@ class SAQQuantizer : public Quantizer {
                     for (int width = min_width; width <= static_cast<int>(SAQ_MAX_CODE_WIDTH);
                          ++width) {
                         // Distortion of the segment at this width, kappa * energy^2 / length; it
-                        // costs its codes plus a 16-bit rescale, in units of PLAN_BIT_UNIT bits
+                        // costs its codes, in units of PLAN_BIT_UNIT bits
                         const double cost = kappas[width] * energy * energy / length;
-                        const int units = static_cast<int>(
-                            std::ceil((stored_length * width + FACTOR_BITS) / PLAN_BIT_UNIT)
-                        );
+                        const int units =
+                            static_cast<int>(std::ceil(stored_length * width / PLAN_BIT_UNIT));
                         for (int u = 0; u + units <= max_units; ++u) {
                             const double previous_cost = best[at(i, u)];
                             if (previous_cost == infinity) {
@@ -778,53 +808,55 @@ class SAQQuery {
     float residual_squared_norm = 0.0f;
 };
 
-// Every vector's estimate starts at |r|^2 + |q_c|^2, then each chunk adds its -2 <q_c, r> term
+// Every vector's estimate starts at its additive factor plus query_squared_distance, the query's
+// squared distance to the codes' reference (the cluster's centroid for per-leaf codes, else the
+// mean); then each chunk adds its -2 <q - mean, v> term
 inline void StartSAQEstimates(
-    const uint16_t* residual_norms,
+    const float* additive_factors,
     size_t n_vectors,
-    float query_squared_norm,
+    float query_squared_distance,
     float* estimates
 ) {
-    nk_cast(residual_norms, nk_f16_k, n_vectors, estimates, nk_f32_k);
     PDX_VECTORIZE_LOOP
     for (size_t vector_idx = 0; vector_idx < n_vectors; ++vector_idx) {
-        estimates[vector_idx] = estimates[vector_idx] * estimates[vector_idx] + query_squared_norm;
+        estimates[vector_idx] = additive_factors[vector_idx] + query_squared_distance;
     }
 }
 
 // StartSAQEstimates for the vectors at positions
 inline void StartSAQEstimatesPruning(
-    const uint16_t* residual_norms,
+    const float* additive_factors,
     const uint32_t* positions,
     size_t n_positions,
-    float query_squared_norm,
+    float query_squared_distance,
     float* estimates
 ) {
     for (size_t position_idx = 0; position_idx < n_positions; ++position_idx) {
-        const float residual_norm =
-            ReadHalf(reinterpret_cast<const uint8_t*>(residual_norms + positions[position_idx]));
-        estimates[position_idx] = residual_norm * residual_norm + query_squared_norm;
+        estimates[position_idx] =
+            additive_factors[positions[position_idx]] + query_squared_distance;
     }
 }
 
 // Every vector's estimate over all of its chunks, from a cluster's SAQ data whose sections hold
-// stride slots; estimates has room for n_vectors + SAQ_SCAN_PADDING values
+// stride slots; estimates has room for n_vectors + SAQ_SCAN_PADDING values. query_squared_distance:
+// the query's squared distance to the cluster's codes' reference (see StartSAQEstimates)
 inline void ComputeSAQEstimates(
     const uint8_t* data,
     size_t n_vectors,
     size_t stride,
     const SAQModel& model,
     const SAQQuery& query,
+    float query_squared_distance,
     float* estimates
 ) {
     using computer = DistanceComputer<DistanceMetric::L2SQ, SAQ>;
-    const auto* rescales = reinterpret_cast<const uint16_t*>(
-        data + stride * model.chunk_record_offsets[model.num_chunks]
-    );
+    const auto* additive_factors =
+        reinterpret_cast<const float*>(data + stride * model.GetAdditiveFactorOffset());
+    const auto* rescales =
+        reinterpret_cast<const uint16_t*>(data + stride * model.GetRescalesOffset());
     const int8_t* query_codes = query.GetCodesPtr();
     const float* dot_scales = query.GetChunkDotScalesPtr();
     const float* dot_offsets = query.GetChunkDotOffsetsPtr();
-    const uint16_t* residual_norms = rescales + model.num_segments * stride;
     const uint32_t first_record_chunk = model.HasPDXU8Head() ? 1 : 0;
     if (model.HasPDXU8Head()) {
         computer::ComputeHeadEstimates(
@@ -834,13 +866,13 @@ inline void ComputeSAQEstimates(
             query_codes,
             dot_scales[0],
             dot_offsets[0],
-            query.GetResidualSquaredNorm(),
+            query_squared_distance,
             rescales,
-            residual_norms,
+            additive_factors,
             estimates
         );
     } else {
-        StartSAQEstimates(residual_norms, n_vectors, query.GetResidualSquaredNorm(), estimates);
+        StartSAQEstimates(additive_factors, n_vectors, query_squared_distance, estimates);
     }
     for (uint32_t chunk_idx = first_record_chunk; chunk_idx < model.num_chunks; ++chunk_idx) {
         computer::GetAccumulateTailEstimates(model.chunk_widths[chunk_idx])(

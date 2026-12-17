@@ -972,9 +972,9 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         const int8_t* PDX_RESTRICT query_codes,
         float dot_scale,
         float dot_offset,
-        float query_squared_norm,
+        float query_squared_distance,
         const uint16_t* PDX_RESTRICT head_rescales,
-        const uint16_t* PDX_RESTRICT residual_norms,
+        const float* PDX_RESTRICT additive_factors,
         const uint8_t* PDX_RESTRICT selection,
         float threshold,
         uint32_t* PDX_RESTRICT positions,
@@ -985,7 +985,7 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         LoadHeadQuery(query_codes, query_groups);
         const __m512 dot_scale_vec = _mm512_set1_ps(dot_scale);
         const __m512 dot_offset_vec = _mm512_set1_ps(dot_offset);
-        const __m512 query_squared_norm_vec = _mm512_set1_ps(query_squared_norm);
+        const __m512 query_squared_distance_vec = _mm512_set1_ps(query_squared_distance);
         const __m512 threshold_vec = _mm512_set1_ps(threshold);
         const __m512i lane_offsets =
             _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
@@ -1001,12 +1001,13 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
             );
             const __m512 rescale =
                 _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(valid, head_rescales + vector_idx));
-            const __m512 residual_norm =
-                _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(valid, residual_norms + vector_idx));
             const __m512 estimate = _mm512_fmadd_ps(
                 rescale,
                 _mm512_fmsub_ps(_mm512_cvtepi32_ps(dot), dot_scale_vec, dot_offset_vec),
-                _mm512_fmadd_ps(residual_norm, residual_norm, query_squared_norm_vec)
+                _mm512_add_ps(
+                    _mm512_maskz_loadu_ps(valid, additive_factors + vector_idx),
+                    query_squared_distance_vec
+                )
             );
             __mmask16 keep = valid;
             if (selection != nullptr) {
@@ -1035,9 +1036,9 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         const int8_t* PDX_RESTRICT query_codes,
         float dot_scale,
         float dot_offset,
-        float query_squared_norm,
+        float query_squared_distance,
         const uint16_t* PDX_RESTRICT head_rescales,
-        const uint16_t* PDX_RESTRICT residual_norms,
+        const float* PDX_RESTRICT additive_factors,
         float threshold,
         uint32_t* PDX_RESTRICT positions,
         float* PDX_RESTRICT estimates,
@@ -1048,7 +1049,7 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         LoadHeadQuery(query_codes, query_groups);
         const __m512 dot_scale_vec = _mm512_set1_ps(dot_scale);
         const __m512 dot_offset_vec = _mm512_set1_ps(dot_offset);
-        const __m512 query_squared_norm_vec = _mm512_set1_ps(query_squared_norm);
+        const __m512 query_squared_distance_vec = _mm512_set1_ps(query_squared_distance);
         const __m512 threshold_vec = _mm512_set1_ps(threshold);
         size_t num_kept = 0;
         for (size_t position_idx = 0; position_idx < num_positions; position_idx += 16) {
@@ -1085,14 +1086,13 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
                 _mm512_cvtph_ps(_mm512_cvtepi32_epi16(_mm512_mask_i32gather_epi32(
                     _mm512_setzero_si512(), valid, half_offsets, head_rescales, 1
                 )));
-            const __m512 residual_norm =
-                _mm512_cvtph_ps(_mm512_cvtepi32_epi16(_mm512_mask_i32gather_epi32(
-                    _mm512_setzero_si512(), valid, half_offsets, residual_norms, 1
-                )));
+            const __m512 additive_factor = _mm512_mask_i32gather_ps(
+                _mm512_setzero_ps(), valid, position_vec, additive_factors, 4
+            );
             const __m512 estimate = _mm512_fmadd_ps(
                 rescale,
                 _mm512_fmsub_ps(_mm512_cvtepi32_ps(dot), dot_scale_vec, dot_offset_vec),
-                _mm512_fmadd_ps(residual_norm, residual_norm, query_squared_norm_vec)
+                _mm512_add_ps(additive_factor, query_squared_distance_vec)
             );
             num_kept += Compact16(
                 _mm512_mask_cmp_ps_mask(valid, estimate, threshold_vec, _CMP_LT_OQ),
@@ -1172,16 +1172,16 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         const int8_t* PDX_RESTRICT query_codes,
         float dot_scale,
         float dot_offset,
-        float query_squared_norm,
+        float query_squared_distance,
         const uint16_t* PDX_RESTRICT head_rescales,
-        const uint16_t* PDX_RESTRICT residual_norms,
+        const float* PDX_RESTRICT additive_factors,
         float* PDX_RESTRICT estimates
     ) {
         __m512i query_groups[NUM_HEAD_GROUPS];
         LoadHeadQuery(query_codes, query_groups);
         const __m512 dot_scale_vec = _mm512_set1_ps(dot_scale);
         const __m512 dot_offset_vec = _mm512_set1_ps(dot_offset);
-        const __m512 query_squared_norm_vec = _mm512_set1_ps(query_squared_norm);
+        const __m512 query_squared_distance_vec = _mm512_set1_ps(query_squared_distance);
         for (size_t vector_idx = 0; vector_idx < num_vectors; vector_idx += 16) {
             const size_t remaining = num_vectors - vector_idx;
             const __mmask16 valid = remaining >= 16 ? static_cast<__mmask16>(0xFFFF)
@@ -1193,15 +1193,16 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
             );
             const __m512 rescale =
                 _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(valid, head_rescales + vector_idx));
-            const __m512 residual_norm =
-                _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(valid, residual_norms + vector_idx));
             _mm512_mask_storeu_ps(
                 estimates + vector_idx,
                 valid,
                 _mm512_fmadd_ps(
                     rescale,
                     _mm512_fmsub_ps(_mm512_cvtepi32_ps(dot), dot_scale_vec, dot_offset_vec),
-                    _mm512_fmadd_ps(residual_norm, residual_norm, query_squared_norm_vec)
+                    _mm512_add_ps(
+                        _mm512_maskz_loadu_ps(valid, additive_factors + vector_idx),
+                        query_squared_distance_vec
+                    )
                 )
             );
         }

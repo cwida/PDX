@@ -184,8 +184,7 @@ choice. Suggest an update when a rule here or a comment has gone stale.
   from `SAQ_PDX_U8_HEAD_MIN_DIMENSIONS`. A head of any other width is stored and scanned as a record.
 - T is not a random rotation, so k-means runs with `use_superkmeans_pruning = false`, and cluster sketches live in a
   further rotated domain (`ClusterSketchRotation`), drawn at `BuildIndex`, saved, never redrawn on load.
-- Rows store fp16 |r|, not |r|² (fp16 holds that only up to |r| = 256); readers square it. A row with |r| above 65,504
-  gets an infinite estimate and is never returned.
+- The bits per dimension budget the codes only: a row's factors (layout in `saq.hpp`) are on top.
 - `FindBestScale` (exact extended RaBitQ) runs only in the fit; per-row encoding uses the small scale grid.
 - The pruning bound's ε is calibrated on data at `saq_pruning_significance`; `Append`/`BulkAppend` recalibrate once
   the live rows reach `SAQ_RECALIBRATION_GROWTH_FACTOR` times `num_embeddings_at_calibration`.

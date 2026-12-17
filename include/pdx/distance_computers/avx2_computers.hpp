@@ -1041,9 +1041,9 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         const int8_t* PDX_RESTRICT query_codes,
         float dot_scale,
         float dot_offset,
-        float query_squared_norm,
+        float query_squared_distance,
         const uint16_t* PDX_RESTRICT head_rescales,
-        const uint16_t* PDX_RESTRICT residual_norms,
+        const float* PDX_RESTRICT additive_factors,
         const uint8_t* PDX_RESTRICT selection,
         float threshold,
         uint32_t* PDX_RESTRICT positions,
@@ -1054,7 +1054,7 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         std::memcpy(group_codes, query_codes, sizeof(group_codes));
         const __m256 dot_scale_vec = _mm256_set1_ps(dot_scale);
         const __m256 dot_offset_vec = _mm256_set1_ps(dot_offset);
-        const __m256 query_squared_norm_vec = _mm256_set1_ps(query_squared_norm);
+        const __m256 query_squared_distance_vec = _mm256_set1_ps(query_squared_distance);
         const __m256 threshold_vec = _mm256_set1_ps(threshold);
         const __m256i lane_offsets = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         size_t num_kept = 0;
@@ -1063,11 +1063,12 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
             const __m256i dot =
                 HeadDots8(head + vector_idx * U8_INTERLEAVE_SIZE, stride, num_valid, group_codes);
             const __m256 rescale = LoadHalves8(head_rescales + vector_idx, num_valid);
-            const __m256 residual_norm = LoadHalves8(residual_norms + vector_idx, num_valid);
+            const __m256 additive_factor =
+                _mm256_maskload_ps(additive_factors + vector_idx, ValidLanes8(num_valid));
             const __m256 estimate = _mm256_fmadd_ps(
                 rescale,
                 _mm256_fmsub_ps(_mm256_cvtepi32_ps(dot), dot_scale_vec, dot_offset_vec),
-                _mm256_fmadd_ps(residual_norm, residual_norm, query_squared_norm_vec)
+                _mm256_add_ps(additive_factor, query_squared_distance_vec)
             );
             auto keep_mask =
                 static_cast<uint32_t>(
@@ -1105,9 +1106,9 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         const int8_t* PDX_RESTRICT query_codes,
         float dot_scale,
         float dot_offset,
-        float query_squared_norm,
+        float query_squared_distance,
         const uint16_t* PDX_RESTRICT head_rescales,
-        const uint16_t* PDX_RESTRICT residual_norms,
+        const float* PDX_RESTRICT additive_factors,
         float threshold,
         uint32_t* PDX_RESTRICT positions,
         float* PDX_RESTRICT estimates,
@@ -1118,7 +1119,7 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         std::memcpy(group_codes, query_codes, sizeof(group_codes));
         const __m256 dot_scale_vec = _mm256_set1_ps(dot_scale);
         const __m256 dot_offset_vec = _mm256_set1_ps(dot_offset);
-        const __m256 query_squared_norm_vec = _mm256_set1_ps(query_squared_norm);
+        const __m256 query_squared_distance_vec = _mm256_set1_ps(query_squared_distance);
         const __m256 threshold_vec = _mm256_set1_ps(threshold);
         size_t num_kept = 0;
         for (size_t position_idx = 0; position_idx < num_positions; position_idx += 8) {
@@ -1147,17 +1148,16 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
                 _mm256_add_epi32(dots[0], dots[1]), _mm256_add_epi32(dots[2], dots[3])
             ));
             uint16_t lane_rescales[8] = {};
-            uint16_t lane_residual_norms[8] = {};
+            float lane_additive_factors[8] = {};
             for (size_t lane = 0; lane < num_valid; ++lane) {
                 lane_rescales[lane] = head_rescales[positions[position_idx + lane]];
-                lane_residual_norms[lane] = residual_norms[positions[position_idx + lane]];
+                lane_additive_factors[lane] = additive_factors[positions[position_idx + lane]];
             }
             const __m256 rescale = LoadHalves8(lane_rescales);
-            const __m256 residual_norm = LoadHalves8(lane_residual_norms);
             const __m256 estimate = _mm256_fmadd_ps(
                 rescale,
                 _mm256_fmsub_ps(_mm256_cvtepi32_ps(dot), dot_scale_vec, dot_offset_vec),
-                _mm256_fmadd_ps(residual_norm, residual_norm, query_squared_norm_vec)
+                _mm256_add_ps(_mm256_loadu_ps(lane_additive_factors), query_squared_distance_vec)
             );
             num_kept += Compact8(
                 static_cast<uint32_t>(
@@ -1242,25 +1242,26 @@ class SIMDComputer<DistanceMetric::L2SQ, Quantization::SAQ> {
         const int8_t* PDX_RESTRICT query_codes,
         float dot_scale,
         float dot_offset,
-        float query_squared_norm,
+        float query_squared_distance,
         const uint16_t* PDX_RESTRICT head_rescales,
-        const uint16_t* PDX_RESTRICT residual_norms,
+        const float* PDX_RESTRICT additive_factors,
         float* PDX_RESTRICT estimates
     ) {
         int32_t group_codes[NUM_HEAD_GROUPS];
         std::memcpy(group_codes, query_codes, sizeof(group_codes));
         const __m256 dot_scale_vec = _mm256_set1_ps(dot_scale);
         const __m256 dot_offset_vec = _mm256_set1_ps(dot_offset);
-        const __m256 query_squared_norm_vec = _mm256_set1_ps(query_squared_norm);
+        const __m256 query_squared_distance_vec = _mm256_set1_ps(query_squared_distance);
         for (size_t vector_idx = 0; vector_idx < num_vectors; vector_idx += 8) {
             const size_t num_valid = std::min<size_t>(8, num_vectors - vector_idx);
             const __m256i dot =
                 HeadDots8(head + vector_idx * U8_INTERLEAVE_SIZE, stride, num_valid, group_codes);
-            const __m256 residual_norm = LoadHalves8(residual_norms + vector_idx, num_valid);
+            const __m256 additive_factor =
+                _mm256_maskload_ps(additive_factors + vector_idx, ValidLanes8(num_valid));
             const __m256 estimate = _mm256_fmadd_ps(
                 LoadHalves8(head_rescales + vector_idx, num_valid),
                 _mm256_fmsub_ps(_mm256_cvtepi32_ps(dot), dot_scale_vec, dot_offset_vec),
-                _mm256_fmadd_ps(residual_norm, residual_norm, query_squared_norm_vec)
+                _mm256_add_ps(additive_factor, query_squared_distance_vec)
             );
             if (num_valid == 8) {
                 _mm256_storeu_ps(estimates + vector_idx, estimate);
