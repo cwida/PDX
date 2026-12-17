@@ -286,7 +286,7 @@ class SAQQuantizer : public Quantizer {
         const SAQModel& model,
         uint8_t* PDX_RESTRICT encoded,
         SAQEncodingScratch& scratch,
-        const float* PDX_RESTRICT leaf_centroid = nullptr
+        const float* leaf_centroid = nullptr
     ) const {
         using computer = DistanceComputer<DistanceMetric::L2SQ, SAQ>;
         const float* mean = model.rotated_mean.get();
@@ -339,7 +339,7 @@ class SAQQuantizer : public Quantizer {
         const uint8_t* PDX_RESTRICT encoded,
         const SAQModel& model,
         float* PDX_RESTRICT out,
-        const float* PDX_RESTRICT leaf_centroid = nullptr
+        const float* leaf_centroid = nullptr
     ) const {
         using computer = DistanceComputer<DistanceMetric::L2SQ, SAQ>;
         const uint8_t* rescales = encoded + model.GetRescalesOffset();
