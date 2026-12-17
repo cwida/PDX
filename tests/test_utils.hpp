@@ -36,6 +36,18 @@ inline uint32_t GetSAQBitsPerDimension(const std::string& index_type) {
     return index_type == "pdx_saq3" ? 3 : 4;
 }
 
+inline bool IsSAQIndexType(const std::string& index_type) {
+    return index_type == "pdx_saq3" || index_type == "pdx_saq4";
+}
+
+// The centre of an SAQ index's PCA_LVQ8 centroids (its model's rotated_mean); null for other
+// indexes
+inline const float* GetSAQRotatedMeanOrNull(const PDX::IPDXIndex& index) {
+    const auto* saq_index = dynamic_cast<const PDX::PDXIndexSAQ*>(&index);
+    return saq_index != nullptr ? saq_index->GetSearcher().pdx_data.saq_model.rotated_mean.get()
+                                : nullptr;
+}
+
 inline std::string TempPath(const std::string& name) {
     return (std::filesystem::temp_directory_path() / name).string();
 }
@@ -272,16 +284,24 @@ inline size_t CountEmptyClusters(const PDX::IPDXIndex& index) {
 }
 
 // The centroid quantizations under test: the recall that ranking by them may lose against float32,
-// the bytes of one encoded centroid, and the bytes the centroids keep after the last one
+// the bytes of one encoded centroid, the bytes the centroids keep after the last one, the bytes of
+// their centre, and whether only SAQ indexes take them
 struct QuantizedCentroidsTestCase {
     PDX::CentroidQuantization centroid_quantization;
     float recall_tolerance;
     size_t (*encoded_centroid_size_in_bytes)(size_t num_dimensions);
     size_t trailing_padding_in_bytes;
+    size_t (*centre_size_in_bytes)(size_t num_dimensions);
+    bool saq_indexes_only;
+
+    bool RunsOnIndexType(const std::string& index_type) const {
+        return !saq_indexes_only || IsSAQIndexType(index_type);
+    }
 };
 
 static constexpr float LVQ8_RECALL_TOLERANCE = 0.01f;
 static constexpr float LVQ4_RECALL_TOLERANCE = 0.02f;
+static constexpr float PCA_LVQ8_RECALL_TOLERANCE = 0.01f;
 
 inline constexpr QuantizedCentroidsTestCase QUANTIZED_CENTROIDS[] = {
     {PDX::CentroidQuantization::LVQ8,
@@ -289,13 +309,25 @@ inline constexpr QuantizedCentroidsTestCase QUANTIZED_CENTROIDS[] = {
      [](size_t num_dimensions) {
          return sizeof(PDX::LVQParams) + PDX::LVQQuantizer<8>::GetCodesSizeInBytes(num_dimensions);
      },
-     PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES},
+     PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES,
+     [](size_t) { return size_t{0}; },
+     /*saq_indexes_only=*/false},
     {PDX::CentroidQuantization::LVQ4,
      LVQ4_RECALL_TOLERANCE,
      [](size_t num_dimensions) {
          return sizeof(PDX::LVQParams) + PDX::LVQQuantizer<4>::GetCodesSizeInBytes(num_dimensions);
      },
-     PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES},
+     PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES,
+     [](size_t) { return size_t{0}; },
+     /*saq_indexes_only=*/false},
+    {PDX::CentroidQuantization::PCA_LVQ8,
+     PCA_LVQ8_RECALL_TOLERANCE,
+     [](size_t num_dimensions) {
+         return sizeof(PDX::LVQParams) + PDX::PCALVQQuantizer::GetCodesSizeInBytes(num_dimensions);
+     },
+     PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES,
+     [](size_t num_dimensions) { return num_dimensions * sizeof(float); },
+     /*saq_indexes_only=*/true},
 };
 
 class CountingAllocator final : public PDX::MemoryAllocator {

@@ -62,6 +62,9 @@ class PDXTreeIndex : public IPDXIndex {
         if (config.build_cluster_sketches) {
             throw std::invalid_argument("PDXTreeIndex: the tree index has no cluster sketches");
         }
+        if (config.centroid_quantization == CentroidQuantization::PCA_LVQ8) {
+            throw std::invalid_argument("PDXTreeIndex: PCA_LVQ8 centroids are for SAQ indexes");
+        }
         BindExecutor(config);
         SetAllocator(config.allocator);
         index.SetAllocator(config.allocator);
@@ -77,6 +80,9 @@ class PDXTreeIndex : public IPDXIndex {
         config.Validate();
         if (config.build_cluster_sketches) {
             throw std::invalid_argument("PDXTreeIndex: the tree index has no cluster sketches");
+        }
+        if (config.centroid_quantization == CentroidQuantization::PCA_LVQ8) {
+            throw std::invalid_argument("PDXTreeIndex: PCA_LVQ8 centroids are for SAQ indexes");
         }
         BindExecutor(config);
         SetAllocator(config.allocator);

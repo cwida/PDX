@@ -568,6 +568,9 @@ TEST_P(StreamSerializationTest, KeepsCentroidQuantization) {
         passing_ids.push_back(i);
     }
     for (const auto& test_case : TestUtils::QUANTIZED_CENTROIDS) {
+        if (!test_case.RunsOnIndexType(index_type)) {
+            continue;
+        }
         const auto centroid_quantization = test_case.centroid_quantization;
         SCOPED_TRACE(
             "centroid_quantization=" + std::to_string(static_cast<int>(centroid_quantization))

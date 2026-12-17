@@ -3,6 +3,7 @@
 #include "pdx/common.hpp"
 #include "pdx/distance_computers/base_computers.hpp"
 #include "pdx/quantizers/lvq.hpp"
+#include "pdx/quantizers/pca_lvq.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -20,11 +21,13 @@ namespace PDX {
 // query is encoded once instead of once per index.
 class CentroidRankingQuery {
   public:
-    // transformed_query: normalized if the index needs it, then rotated
+    // transformed_query: normalized if the index needs it, then rotated. centre: PCA_LVQ8's centre
+    // (the SAQ indexes' model's rotated_mean); the other quantizations take none
     CentroidRankingQuery(
         const float* transformed_query,
         uint32_t num_dimensions,
-        CentroidQuantization quantization
+        CentroidQuantization quantization,
+        const float* centre = nullptr
     )
         : quantization(quantization) {
         switch (quantization) {
@@ -33,6 +36,15 @@ class CentroidRankingQuery {
         case CentroidQuantization::LVQ8:
         case CentroidQuantization::LVQ4:
             lvq_int8_query.emplace(transformed_query, num_dimensions);
+            break;
+        case CentroidQuantization::PCA_LVQ8:
+            if (centre == nullptr) {
+                throw std::invalid_argument(
+                    "CentroidRankingQuery: PCA_LVQ8 centroids need their centre (the SAQ model's "
+                    "rotated_mean)"
+                );
+            }
+            pca_lvq_int8_query.emplace(transformed_query, num_dimensions, centre);
             break;
         }
     }
@@ -45,10 +57,17 @@ class CentroidRankingQuery {
         }
         return *lvq_int8_query;
     }
+    const PCALVQInt8Query& GetPCALVQInt8Query() const {
+        if (!pca_lvq_int8_query) {
+            throw std::logic_error("CentroidRankingQuery was not encoded for PCA_LVQ8 centroids");
+        }
+        return *pca_lvq_int8_query;
+    }
 
   private:
     CentroidQuantization quantization;
     std::optional<LVQInt8Query> lvq_int8_query;
+    std::optional<PCALVQInt8Query> pca_lvq_int8_query;
 };
 
 class Centroids : public skmeans::AllocatorHolder {
@@ -68,6 +87,16 @@ class Centroids : public skmeans::AllocatorHolder {
 
     CentroidQuantization GetQuantization() const { return quantization; }
     size_t GetNumCentroids() const { return num_centroids; }
+
+    // PCA_LVQ8 centroids are stored and ranked around it: set it before any centroid is stored or
+    // loaded. The other quantizations keep no centre
+    void SetCentre(const float* new_centre) {
+        if (quantization != CentroidQuantization::PCA_LVQ8) {
+            return;
+        }
+        centre = skmeans::AllocateBuffer<float>(GetAllocator(), num_dimensions);
+        std::memcpy(centre.get(), new_centre, num_dimensions * sizeof(float));
+    }
 
     void StoreCentroids(const float* centroids, size_t num_new_centroids) {
         num_centroids = 0;
@@ -134,6 +163,9 @@ class Centroids : public skmeans::AllocatorHolder {
         case CentroidQuantization::LVQ4:
             ComputeLVQDistancesToCentroids<4>(query, out);
             break;
+        case CentroidQuantization::PCA_LVQ8:
+            ComputePCALVQDistancesToCentroids(query, out);
+            break;
         }
     }
 
@@ -165,6 +197,11 @@ class Centroids : public skmeans::AllocatorHolder {
                 query, ranking_query ? &ranking_query->GetLVQInt8Query() : nullptr, out
             );
             break;
+        case CentroidQuantization::PCA_LVQ8:
+            ComputePCALVQDistancesToCentroids(
+                query, ranking_query ? &ranking_query->GetPCALVQInt8Query() : nullptr, out
+            );
+            break;
         }
     }
 
@@ -186,6 +223,9 @@ class Centroids : public skmeans::AllocatorHolder {
             break;
         case CentroidQuantization::LVQ4:
             RoundTripThroughLVQ<4>(centroid);
+            break;
+        case CentroidQuantization::PCA_LVQ8:
+            RoundTripThroughPCALVQ(centroid);
             break;
         }
     }
@@ -228,6 +268,17 @@ class Centroids : public skmeans::AllocatorHolder {
                         ReadLVQParams(centroid_id).dequantized_squared_norm;
                 }
                 break;
+            case CentroidQuantization::PCA_LVQ8: {
+                // The params hold the norm of c - centre: the norm of c needs the decoded centroid
+                std::unique_ptr<float[]> decoded_centroid(new float[num_dimensions]);
+                for (size_t centroid_id = 0; centroid_id < num_centroids; ++centroid_id) {
+                    DecodePCALVQCentroid(centroid_id, decoded_centroid.get());
+                    squared_norms[centroid_id] =
+                        Eigen::Map<const Eigen::VectorXf>(decoded_centroid.get(), num_dimensions)
+                            .squaredNorm();
+                }
+                break;
+            }
             }
             squared_norms_stale = false;
         }
@@ -257,7 +308,8 @@ class Centroids : public skmeans::AllocatorHolder {
             encoded_centroids ? encoded_centroids.get_deleter().Size() : 0;
         const size_t squared_norms_size =
             squared_norms ? squared_norms.get_deleter().Size() * sizeof(float) : 0;
-        return encoded_centroids_size + squared_norms_size;
+        const size_t centre_size = centre ? centre.get_deleter().Size() * sizeof(float) : 0;
+        return encoded_centroids_size + squared_norms_size + centre_size;
     }
 
   private:
@@ -273,6 +325,8 @@ class Centroids : public skmeans::AllocatorHolder {
             return sizeof(LVQParams) + LVQQuantizer<8>::GetCodesSizeInBytes(num_dimensions);
         case CentroidQuantization::LVQ4:
             return sizeof(LVQParams) + LVQQuantizer<4>::GetCodesSizeInBytes(num_dimensions);
+        case CentroidQuantization::PCA_LVQ8:
+            return sizeof(LVQParams) + PCALVQQuantizer::GetCodesSizeInBytes(num_dimensions);
         }
         throw std::runtime_error(
             "Unknown PDX centroid quantization: " + std::to_string(static_cast<int>(quantization))
@@ -286,6 +340,7 @@ class Centroids : public skmeans::AllocatorHolder {
             return 0;
         case CentroidQuantization::LVQ8:
         case CentroidQuantization::LVQ4:
+        case CentroidQuantization::PCA_LVQ8:
             return LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES;
         }
         throw std::runtime_error(
@@ -348,6 +403,9 @@ class Centroids : public skmeans::AllocatorHolder {
         case CentroidQuantization::LVQ4:
             EncodeLVQCentroid<4>(centroid_id, centroid);
             break;
+        case CentroidQuantization::PCA_LVQ8:
+            EncodePCALVQCentroid(centroid_id, centroid);
+            break;
         }
     }
 
@@ -360,6 +418,9 @@ class Centroids : public skmeans::AllocatorHolder {
             break;
         case CentroidQuantization::LVQ4:
             DecodeLVQCentroid<4>(centroid_id, out);
+            break;
+        case CentroidQuantization::PCA_LVQ8:
+            DecodePCALVQCentroid(centroid_id, out);
             break;
         }
     }
@@ -436,6 +497,84 @@ class Centroids : public skmeans::AllocatorHolder {
         }
     }
 
+    PCALVQQuantizer MakePCALVQQuantizer() const {
+        if (!centre) {
+            throw std::logic_error(
+                "Centroids: PCA_LVQ8 centroids need their centre (SetCentre) before they are "
+                "stored, loaded or ranked. Please report this issue."
+            );
+        }
+        return PCALVQQuantizer(num_dimensions, centre.get());
+    }
+
+    void EncodePCALVQCentroid(size_t centroid_id, const float* centroid) {
+        const LVQParams params = MakePCALVQQuantizer().QuantizeEmbedding(
+            centroid, GetEncodedCentroidPtr(centroid_id) + sizeof(LVQParams)
+        );
+        std::memcpy(GetEncodedCentroidPtr(centroid_id), &params, sizeof(LVQParams));
+    }
+
+    void DecodePCALVQCentroid(size_t centroid_id, float* out) const {
+        MakePCALVQQuantizer().DequantizeEmbedding(
+            GetLVQCodesPtr(centroid_id), ReadLVQParams(centroid_id), out
+        );
+    }
+
+    void RoundTripThroughPCALVQ(float* centroid) const {
+        const PCALVQQuantizer quantizer = MakePCALVQQuantizer();
+        std::unique_ptr<uint8_t[]> codes(
+            new uint8_t[PCALVQQuantizer::GetCodesSizeInBytes(num_dimensions)]
+        );
+        const LVQParams params = quantizer.QuantizeEmbedding(centroid, codes.get());
+        quantizer.DequantizeEmbedding(codes.get(), params, centroid);
+    }
+
+    void ComputePCALVQDistancesToCentroids(const float* PDX_RESTRICT query, float* PDX_RESTRICT out)
+        const {
+        const PCALVQQuantizer quantizer = MakePCALVQQuantizer();
+        std::unique_ptr<float[]> centred_query(new float[num_dimensions]);
+        quantizer.SubtractCentre(query, centred_query.get());
+        float centred_query_sum = 0.0f;
+        float centred_query_squared_norm = 0.0f;
+        PDX_VECTORIZE_LOOP
+        for (size_t i = 0; i < num_dimensions; ++i) {
+            centred_query_sum += centred_query[i];
+            centred_query_squared_norm += centred_query[i] * centred_query[i];
+        }
+        for (size_t centroid_id = 0; centroid_id < num_centroids; ++centroid_id) {
+            out[centroid_id] = quantizer.ComputeL2SQ(
+                centred_query.get(),
+                centred_query_sum,
+                centred_query_squared_norm,
+                GetLVQCodesPtr(centroid_id),
+                ReadLVQParams(centroid_id)
+            );
+        }
+    }
+
+    // With the query taken in int8: int8_query, or one built from query when null
+    void ComputePCALVQDistancesToCentroids(
+        const float* PDX_RESTRICT query,
+        const PCALVQInt8Query* int8_query,
+        float* PDX_RESTRICT out
+    ) const {
+        const PCALVQQuantizer quantizer = MakePCALVQQuantizer();
+        std::optional<PCALVQInt8Query> local_int8_query;
+        if (int8_query == nullptr) {
+            int8_query = &local_int8_query.emplace(query, num_dimensions, centre.get());
+        } else if (int8_query->GetNumDimensions() != num_dimensions) {
+            throw std::invalid_argument(
+                "PCALVQInt8Query has " + std::to_string(int8_query->GetNumDimensions()) +
+                " dimensions, the centroids " + std::to_string(num_dimensions)
+            );
+        }
+        for (size_t centroid_id = 0; centroid_id < num_centroids; ++centroid_id) {
+            out[centroid_id] = quantizer.ComputeL2SQWithInt8Query(
+                *int8_query, GetLVQCodesPtr(centroid_id), ReadLVQParams(centroid_id)
+            );
+        }
+    }
+
     CentroidQuantization quantization = CentroidQuantization::F32;
     uint32_t num_dimensions = 0;
     size_t encoded_centroid_size = 0;
@@ -443,6 +582,7 @@ class Centroids : public skmeans::AllocatorHolder {
     size_t num_centroids = 0;
     skmeans::AllocatedBuffer<uint8_t> encoded_centroids;
     skmeans::AllocatedBuffer<float> squared_norms;
+    skmeans::AllocatedBuffer<float> centre;
     bool squared_norms_stale = true;
 };
 

@@ -230,7 +230,8 @@ enum class PDXIndexType : uint8_t {
     PDX_SAQ = 5
 };
 
-enum class CentroidQuantization : uint8_t { F32 = 0, LVQ8 = 1, LVQ4 = 2 };
+// PCA_LVQ8: SAQ indexes only (quantizers/pca_lvq.hpp)
+enum class CentroidQuantization : uint8_t { F32 = 0, LVQ8 = 1, LVQ4 = 2, PCA_LVQ8 = 3 };
 
 enum class RotationKind : uint8_t { DENSE = 0, FHT = 1 };
 
