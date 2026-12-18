@@ -170,6 +170,7 @@ struct Context {
 struct IndexType {
     const char* name;
     Index (*make)(PDX::PDXIndexConfig config);
+    bool reencodes_around_leaf_centroids = false;
 };
 
 const IndexType INDEX_TYPES[] = {
@@ -187,7 +188,8 @@ const IndexType INDEX_TYPES[] = {
      [](PDX::PDXIndexConfig config) -> Index {
          config.saq_bits_per_dimension = 4;
          return std::make_unique<PDX::PDXIndexSAQ>(config);
-     }},
+     },
+     /*reencodes_around_leaf_centroids=*/true},
     {"ivf_saq4_leaf",
      [](PDX::PDXIndexConfig config) -> Index {
          config.saq_bits_per_dimension = 4;
@@ -330,6 +332,18 @@ Result BulkInsert(const Context& context, const IndexType& type) {
     };
 }
 
+Result ReencodeAroundLeafCentroids(const Context& context, const IndexType& type) {
+    const std::vector<float> data = LoadData(context.data_dir);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir);
+    const LoadedIndex loaded = LoadPrepared(context, type);
+    std::vector<size_t> row_ids(N_BASE);
+    std::iota(row_ids.begin(), row_ids.end(), 0);
+    const auto start = Clock::now();
+    loaded.index->ReencodeAroundLeafCentroids(row_ids.data(), data.data(), N_BASE);
+    const double seconds = SecondsSince(start);
+    return {seconds, Recall(SearchAll(*loaded.index, data), ground_truth.base, ground_truth.k)};
+}
+
 Result Rotation(const Context& context, const size_t d, const size_t n_repeats) {
     std::mt19937 rng(SEED);
     std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
@@ -423,6 +437,11 @@ std::vector<Benchmark> MakeBenchmarks() {
              "bulk_insert",
              [&type](const Context& context) { return BulkInsert(context, type); }}
         );
+        if (type.reencodes_around_leaf_centroids) {
+            benchmarks.push_back({"reencode/" + name, "reencode", [&type](const Context& context) {
+                                      return ReencodeAroundLeafCentroids(context, type);
+                                  }});
+        }
     }
     const std::pair<size_t, size_t> rotations[] = {
         {64, 128},
