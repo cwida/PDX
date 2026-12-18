@@ -491,7 +491,7 @@ TEST_F(SAQQuantizerTest, U8HeadFindsEachRowWhenItsClusterIsProbedLast) {
 static constexpr uint32_t PRUNING_TEST_N_PROBE = 16;
 static constexpr float PRUNING_RECALL_TOLERANCE = 0.01f;
 
-// The bound calibrated at the default P_s 0.1 keeps the recall of one that barely prunes
+// The bound calibrated at P_s 0.1 keeps the recall of one that barely prunes
 // (P_s 1e-6), and a loose one (P_s 0.5) prunes true neighbours
 TEST(SAQPruningBoundTest, CalibratedBoundKeepsRecallAndPrunes) {
     constexpr size_t d = TestUtils::MAX_D;

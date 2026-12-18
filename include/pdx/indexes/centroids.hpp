@@ -74,7 +74,6 @@ class CentroidRankingQuery {
 // A query's clusters, nearest centroid first, and its distances to their centroids
 struct ClustersAccessOrder {
     std::vector<uint32_t> cluster_ids;
-    // By cluster id
     std::vector<float> distances_to_centroids;
 };
 

@@ -44,7 +44,7 @@ struct PDXIndexConfig {
     ClusterStorageOrder cluster_storage_order = ClusterStorageOrder::NEAREST_CENTROID_CHAIN;
     uint32_t saq_bits_per_dimension = 3;
     float saq_pruning_significance = 0.01f;
-    bool saq_codes_around_leaf_centroids = false; // F32 or PCA_LVQ8 centroids (not serialized)
+    bool saq_codes_around_leaf_centroids = false;
     // Runs the parallel loops (not owned, not serialized). nullptr: the index creates a default
     // one.
     ParallelExecutor* executor = nullptr;
