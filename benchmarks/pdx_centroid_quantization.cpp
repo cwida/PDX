@@ -1,6 +1,8 @@
-// Centroid quantization end to end: a u8 vanilla IVF whose centroids are float32, LVQ8 or LVQ4 (the
-// search ranks LVQ centroids with an int8 query), through one workload, then an n_probe x k sweep.
-//   BenchmarkCentroidQuantization <dataset> <build|append|churn> <f32|lvq8|lvq4> <results_prefix>
+// Centroid quantization end to end: a vanilla IVF (u8 by default, or SAQ) whose centroids are
+// float32, LVQ8, LVQ4 or PCA-LVQ8 (SAQ only) (the search ranks LVQ centroids with an int8 query),
+// through one workload, then an n_probe x k sweep.
+//   BenchmarkCentroidQuantization <dataset> <build|append|churn> <f32|lvq8|lvq4|pca_lvq8>
+//                                 <results_prefix> [u8|saq3|saq4]
 // Workloads, in fractions of the dataset:
 //   build:  BUILD 1.0
 //   append: BUILD 0.5, APPEND 0.5
@@ -66,6 +68,9 @@ PDX::CentroidQuantization GetCentroidQuantization(const std::string& name) {
     if (name == "lvq4") {
         return PDX::CentroidQuantization::LVQ4;
     }
+    if (name == "pca_lvq8") {
+        return PDX::CentroidQuantization::PCA_LVQ8;
+    }
     throw std::invalid_argument("Unknown centroid quantization: " + name);
 }
 
@@ -113,13 +118,15 @@ std::vector<float> ReadFloats(const std::string& path, size_t count) {
 int main(int argc, char* argv[]) {
     if (argc < 5) {
         std::cerr << "Usage: " << argv[0]
-                  << " <dataset> <build|append|churn> <f32|lvq8|lvq4> <results_prefix>\n";
+                  << " <dataset> <build|append|churn> <f32|lvq8|lvq4|pca_lvq8> <results_prefix>"
+                     " [u8|saq3|saq4]\n";
         return 1;
     }
     const std::string dataset = argv[1];
     const std::string workload_name = argv[2];
     const std::string centroids_name = argv[3];
     const std::string results_prefix = argv[4];
+    const std::string index_name = argc > 5 ? argv[5] : "u8";
     const auto workload = GetWorkload(workload_name);
     const auto centroid_quantization = GetCentroidQuantization(centroids_name);
     const auto& info = RAW_DATASET_PARAMS.at(dataset);
@@ -146,7 +153,16 @@ int main(int argc, char* argv[]) {
         .hierarchical_indexing = false,
         .centroid_quantization = centroid_quantization,
     };
-    PDX::PDXIndexU8 index(config);
+    std::unique_ptr<PDX::IPDXIndex> owned_index;
+    if (index_name == "u8") {
+        owned_index = std::make_unique<PDX::PDXIndexU8>(config);
+    } else if (index_name == "saq3" || index_name == "saq4") {
+        config.saq_bits_per_dimension = index_name == "saq3" ? 3 : 4;
+        owned_index = std::make_unique<PDX::PDXIndexSAQ>(config);
+    } else {
+        throw std::invalid_argument("Unknown index: " + index_name);
+    }
+    PDX::IPDXIndex& index = *owned_index;
 
     auto phases = OpenCsv(
         results_prefix + "_phases.csv",

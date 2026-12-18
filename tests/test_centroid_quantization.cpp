@@ -155,6 +155,44 @@ TEST(LVQQuantizerTest, Int8QueryDistanceWithinItsBound) {
     ExpectInt8QueryDistanceWithinItsBound<4>();
 }
 
+// A centroid decodes within half a step of itself, and the int8 distance is within its bound of the
+// exact distance to the decoded centroid: each int8 value of the centred query is within half its
+// scale (the head's or the rest's) of the float one.
+TEST(PCALVQQuantizerTest, Int8QueryDistanceWithinItsBound) {
+    for (size_t d : {7, 64, 65, 128, 384}) {
+        SCOPED_TRACE("d=" + std::to_string(d));
+        const auto vectors = skmeans::GenerateRandomVectors(3, d, -1.0f, 1.0f, 42);
+        const float* centroid = vectors.data();
+        const float* query = vectors.data() + d;
+        const float* centre = vectors.data() + 2 * d;
+        const PDX::PCALVQQuantizer quantizer(d, centre);
+        std::vector<uint8_t> codes(
+            PDX::PCALVQQuantizer::GetCodesSizeInBytes(d) + PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES
+        );
+        const PDX::LVQParams params = quantizer.QuantizeEmbedding(centroid, codes.data());
+        std::vector<float> decoded(d);
+        quantizer.DequantizeEmbedding(codes.data(), params, decoded.data());
+
+        const PDX::PCALVQInt8Query int8_query(query, static_cast<uint32_t>(d), centre);
+        float exact_distance = 0.0f;
+        float bound = 0.0f;
+        for (size_t j = 0; j < d; ++j) {
+            EXPECT_LE(std::abs(centroid[j] - decoded[j]), 0.5f * params.quantization_step + 1e-5f);
+            const float difference = query[j] - decoded[j];
+            exact_distance += difference * difference;
+            const float scale = j < PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES
+                                    ? int8_query.GetHeadScale()
+                                    : int8_query.GetRestScale();
+            bound += scale * (decoded[j] - centre[j] - params.quantization_base);
+        }
+        EXPECT_NEAR(
+            quantizer.ComputeL2SQWithInt8Query(int8_query, codes.data(), params),
+            exact_distance,
+            bound + 1e-5f * (int8_query.GetSquaredNorm() + params.dequantized_squared_norm)
+        );
+    }
+}
+
 class CentroidQuantizationTest : public ::testing::TestWithParam<std::string> {};
 
 // Ranking by the quantized centroids keeps the recall of ranking by the float32 ones, single-shot
@@ -177,6 +215,9 @@ TEST_P(CentroidQuantizationTest, RecallMatchesF32) {
     const float f32_cursor_recall = ComputeCursorRecall(*f32_index, data.queries.data(), gt);
 
     for (const auto& test_case : TestUtils::QUANTIZED_CENTROIDS) {
+        if (!test_case.RunsOnIndexType(GetParam())) {
+            continue;
+        }
         SCOPED_TRACE(
             "centroid_quantization=" +
             std::to_string(static_cast<int>(test_case.centroid_quantization))
@@ -207,6 +248,9 @@ TEST_P(CentroidQuantizationTest, SharedRankingQueryRanksAsTheIndexOwn) {
     auto data = TestUtils::LoadTestData(D);
     const float* query = data.queries.data();
     for (const auto& test_case : TestUtils::QUANTIZED_CENTROIDS) {
+        if (!test_case.RunsOnIndexType(GetParam())) {
+            continue;
+        }
         SCOPED_TRACE(
             "centroid_quantization=" +
             std::to_string(static_cast<int>(test_case.centroid_quantization))
@@ -217,7 +261,10 @@ TEST_P(CentroidQuantizationTest, SharedRankingQueryRanksAsTheIndexOwn) {
             data.train.data(),
             TestUtils::N_TRAIN
         );
-        const PDX::CentroidRankingQuery ranking_query(query, D, test_case.centroid_quantization);
+        const float* centre = TestUtils::GetSAQRotatedMeanOrNull(*index);
+        const PDX::CentroidRankingQuery ranking_query(
+            query, D, test_case.centroid_quantization, centre
+        );
         const size_t num_clusters = index->GetNumClusters();
         std::vector<float> own_distances(num_clusters);
         std::vector<float> shared_distances(num_clusters);
@@ -245,7 +292,7 @@ TEST_P(CentroidQuantizationTest, SharedRankingQueryRanksAsTheIndexOwn) {
 
         const PDX::CentroidRankingQuery f32_ranking_query(query, D, PDX::CentroidQuantization::F32);
         const PDX::CentroidRankingQuery fewer_dimensions_ranking_query(
-            query, D - 1, test_case.centroid_quantization
+            query, D - 1, test_case.centroid_quantization, centre
         );
         EXPECT_THROW(
             index->GetDistancesToCentroids(
@@ -328,6 +375,9 @@ TEST_P(CentroidQuantizationTest, MaintenanceKeepsRowsRecallAndAccounting) {
     // ranking loss
     const float f32_recall = run_maintenance(PDX::CentroidQuantization::F32);
     for (const auto& test_case : TestUtils::QUANTIZED_CENTROIDS) {
+        if (!test_case.RunsOnIndexType(GetParam())) {
+            continue;
+        }
         EXPECT_GE(
             run_maintenance(test_case.centroid_quantization),
             f32_recall - MAINTENANCE_RECALL_TOLERANCE - test_case.recall_tolerance
@@ -358,6 +408,9 @@ TEST_P(VanillaCentroidQuantizationTest, QuantizedCentroidsSaveTheirBytes) {
         TestUtils::N_TRAIN
     );
     for (const auto& test_case : TestUtils::QUANTIZED_CENTROIDS) {
+        if (!test_case.RunsOnIndexType(GetParam())) {
+            continue;
+        }
         SCOPED_TRACE(
             "centroid_quantization=" +
             std::to_string(static_cast<int>(test_case.centroid_quantization))
@@ -374,7 +427,7 @@ TEST_P(VanillaCentroidQuantizationTest, QuantizedCentroidsSaveTheirBytes) {
         EXPECT_EQ(
             f32_index->GetInMemorySizeInBytes() - quantized_index->GetInMemorySizeInBytes(),
             f32_index->GetNumClusters() * saved_bytes_per_centroid -
-                test_case.trailing_padding_in_bytes
+                test_case.trailing_padding_in_bytes - test_case.centre_size_in_bytes(D)
         );
     }
 }

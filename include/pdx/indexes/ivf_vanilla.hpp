@@ -249,6 +249,11 @@ class PDXIndex : public IPDXIndex {
 
     explicit PDXIndex(PDXIndexConfig config) : config(config) {
         config.Validate();
+        if constexpr (Q != SAQ) {
+            if (config.centroid_quantization == CentroidQuantization::PCA_LVQ8) {
+                throw std::invalid_argument("PDXIndex: PCA_LVQ8 centroids are for SAQ indexes");
+            }
+        }
         BindExecutor(config);
         SetAllocator(config.allocator);
         index.SetAllocator(config.allocator);
@@ -264,6 +269,11 @@ class PDXIndex : public IPDXIndex {
     PDXIndex(PDXIndexConfig config, PDX::ADSamplingPruner& external_pruner)
         : config(config), pruner(&external_pruner) {
         config.Validate();
+        if constexpr (Q != SAQ) {
+            if (config.centroid_quantization == CentroidQuantization::PCA_LVQ8) {
+                throw std::invalid_argument("PDXIndex: PCA_LVQ8 centroids are for SAQ indexes");
+            }
+        }
         BindExecutor(config);
         SetAllocator(config.allocator);
         index.SetAllocator(config.allocator);
@@ -664,6 +674,9 @@ class PDXIndex : public IPDXIndex {
             );
         }
         index.SetAllocator(&GetAllocator());
+        if constexpr (Q == PDX::SAQ) {
+            index.centroids.SetCentre(index.saq_model.rotated_mean.get());
+        }
         if (config.build_cluster_sketches) {
             // NOLINTNEXTLINE(bugprone-branch-clone)
             if constexpr (Q == PDX::SAQ) {

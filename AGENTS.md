@@ -41,7 +41,7 @@ When the change is finished, ask the user whether to run this gate. Run it once,
 4. `venv/bin/pip install .` builds and the examples run (`venv/bin/python3 examples/<name>.py`). Only `pdx_simple.py`
    is self-contained; the others read `benchmarks/datasets/downloaded/*.hdf5` and are skipped without it.
 5. New behaviour has a test. Refactors rely on the existing suite. Before creating a new test, ask yourself: does an existing unit test already verify this behavior? A bug fix has a regression test, run before the fix: it fails on the unfixed code and passes with the fix. 
-6. This file still matches the code.
+6. This file still matches the code. Keep it lean: short summaries, nothing the code already says.
 
 ## Working agreements
 
@@ -192,10 +192,11 @@ choice. Suggest an update when a rule here or a comment has gone stale.
   model)`); without one it throws.
 - The scans read and write up to `SAQ_SCAN_PADDING` lanes past the last vector: size their buffers for it.
 
-### Centroids (`indexes/centroids.hpp`, `quantizers/lvq.hpp`)
+### Centroids (`indexes/centroids.hpp`, `quantizers/lvq.hpp`, `quantizers/pca_lvq.hpp`)
 
-- Stored once, in `PDXIndexConfig::centroid_quantization` (F32, LVQ8, LVQ4); no float copy is kept. The tree's L0
-  stays F32 and Flat ignores the setting.
+- Stored once, in `PDXIndexConfig::centroid_quantization` (F32, LVQ8, LVQ4, PCA_LVQ8); no float copy is kept. The
+  tree's L0 stays F32 and Flat ignores the setting.
+- PCA_LVQ8 (SAQ only) is LVQ8 around the SAQ mean.
 - Ranking uses an int8 query (`ComputeApproximateDistancesToCentroids`); `Append`'s nearest centroid and the split's
   neighbour search use exact distances to the decoded centroids.
 - The int8 kernels read whole `LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES` chunks: the query is zero-padded and the centroids

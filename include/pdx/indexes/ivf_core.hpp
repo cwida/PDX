@@ -242,6 +242,9 @@ class IVF : public skmeans::AllocatorHolder {
         is_normalized = ReadValue<char>(reader) != 0;
 
         centroids = Centroids(centroid_quantization, num_dimensions, &GetAllocator());
+        if constexpr (Q == Quantization::SAQ) {
+            centroids.SetCentre(saq_model.rotated_mean.get());
+        }
         centroids.Load(reader, num_clusters);
 
         if constexpr (Q == U8) {
@@ -429,6 +432,9 @@ class IVF : public skmeans::AllocatorHolder {
         }
         is_normalized = ReadValue<char>(reader) != 0;
         centroids = Centroids(centroid_quantization, num_dimensions, &GetAllocator());
+        if constexpr (Q == Quantization::SAQ) {
+            centroids.SetCentre(saq_model.rotated_mean.get());
+        }
         centroids.Load(reader, num_clusters);
         if constexpr (Q == U8) {
             quantization_base = ReadValue<float>(reader);
