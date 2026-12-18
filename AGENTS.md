@@ -186,6 +186,7 @@ choice. Suggest an update when a rule here or a comment has gone stale.
   further rotated domain (`ClusterSketchRotation`), drawn at `BuildIndex`, saved, never redrawn on load.
 - The bits per dimension budget the codes only: a row's factors (layout in `saq.hpp`) are on top.
 - `saq_codes_around_leaf_centroids` codes rows around their cluster's centroid: they never split, merge or move.
+  `ReencodeAroundLeafCentroids` converts a global index.
 - `FindBestScale` (exact extended RaBitQ) runs only in the fit; per-row encoding uses the small scale grid.
 - The pruning bound's ε is calibrated on data at `saq_pruning_significance`; `Append`/`BulkAppend` recalibrate once
   the live rows reach `SAQ_RECALIBRATION_GROWTH_FACTOR` times `num_embeddings_at_calibration`.
