@@ -148,7 +148,15 @@ TEST_P(SerializationTest, LoadAutoDetectsType) {
 INSTANTIATE_TEST_SUITE_P(
     AllIndexTypes,
     SerializationTest,
-    ::testing::Values("pdx_f32", "pdx_u8", "pdx_tree_f32", "pdx_tree_u8", "pdx_saq3", "pdx_saq4"),
+    ::testing::Values(
+        "pdx_f32",
+        "pdx_u8",
+        "pdx_tree_f32",
+        "pdx_tree_u8",
+        "pdx_saq3",
+        "pdx_saq4",
+        "pdx_saq4_leaf"
+    ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
 
@@ -166,7 +174,7 @@ SharedRotation MakeSharedRotation(
 ) {
     const uint32_t d = config.num_dimensions;
     SharedRotation shared_rotation;
-    if (index_type != "pdx_saq3" && index_type != "pdx_saq4") {
+    if (!TestUtils::IsSAQIndexType(index_type)) {
         shared_rotation.pruner = std::make_unique<PDX::ADSamplingPruner>(d, TestUtils::SEED);
         return shared_rotation;
     }
@@ -203,8 +211,10 @@ std::unique_ptr<PDX::IPDXIndex> BuildOnPruner(
     if (index_type == "pdx_f32") {
         return std::make_unique<PDX::PDXIndexF32>(config, pruner);
     }
-    if (index_type == "pdx_saq3" || index_type == "pdx_saq4") {
-        return std::make_unique<PDX::PDXIndexSAQ>(config, pruner, saq_model);
+    if (TestUtils::IsSAQIndexType(index_type)) {
+        PDX::PDXIndexConfig saq_config = config;
+        TestUtils::ApplySAQIndexType(index_type, saq_config);
+        return std::make_unique<PDX::PDXIndexSAQ>(saq_config, pruner, saq_model);
     }
     if (index_type == "pdx_u8") {
         return std::make_unique<PDX::PDXIndexU8>(config, pruner);
@@ -369,8 +379,8 @@ TEST_P(StreamSerializationTest, ResidentDataLoadSearchesThroughTheClusterSource)
     ExpectSameResults(*index, *loaded, data.queries.data(), d, passing_ids);
 
     // Flat and the tree load everything.
-    const bool pages_clusters = index_type == "pdx_f32" || index_type == "pdx_u8" ||
-                                index_type == "pdx_saq3" || index_type == "pdx_saq4";
+    const bool pages_clusters =
+        index_type == "pdx_f32" || index_type == "pdx_u8" || TestUtils::IsSAQIndexType(index_type);
     EXPECT_EQ(source.num_acquired > 0, pages_clusters);
     EXPECT_TRUE(source.acquired_clusters.empty());
     if (pages_clusters) {
@@ -384,8 +394,8 @@ TEST_P(StreamSerializationTest, PagedDataIsTheStreamAfterTheResidentData) {
     const std::string& index_type = GetParam();
     const size_t d = 128;
     auto data = TestUtils::LoadTestData(d);
-    const bool pages_clusters = index_type == "pdx_f32" || index_type == "pdx_u8" ||
-                                index_type == "pdx_saq3" || index_type == "pdx_saq4";
+    const bool pages_clusters =
+        index_type == "pdx_f32" || index_type == "pdx_u8" || TestUtils::IsSAQIndexType(index_type);
     for (const bool sketches : {false, true}) {
         // Flat and the tree have no sketches.
         if (sketches && !pages_clusters) {
@@ -425,8 +435,8 @@ TEST_P(StreamSerializationTest, PagedDataIsTheStreamAfterTheResidentData) {
 // An index with empty clusters (more clusters than distinct rows) loads back from its stream
 TEST_P(StreamSerializationTest, LoadsAnIndexWithEmptyClusters) {
     const std::string& index_type = GetParam();
-    if (index_type != "pdx_f32" && index_type != "pdx_u8" && index_type != "pdx_saq3" &&
-        index_type != "pdx_saq4") {
+    if (index_type != "pdx_f32" && index_type != "pdx_u8" &&
+        !TestUtils::IsSAQIndexType(index_type)) {
         GTEST_SKIP() << "Only PDXIndex streams place clusters by offset";
     }
     const size_t d = 128;
@@ -621,8 +631,16 @@ TEST_P(StreamSerializationTest, KeepsCentroidQuantization) {
 INSTANTIATE_TEST_SUITE_P(
     AllIndexTypes,
     StreamSerializationTest,
-    ::testing::
-        Values("pdx_f32", "pdx_u8", "pdx_tree_f32", "pdx_tree_u8", "flat", "pdx_saq3", "pdx_saq4"),
+    ::testing::Values(
+        "pdx_f32",
+        "pdx_u8",
+        "pdx_tree_f32",
+        "pdx_tree_u8",
+        "flat",
+        "pdx_saq3",
+        "pdx_saq4",
+        "pdx_saq4_leaf"
+    ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
 

@@ -43,7 +43,8 @@ struct PDXIndexConfig {
     CentroidQuantization centroid_quantization = CentroidQuantization::F32;
     ClusterStorageOrder cluster_storage_order = ClusterStorageOrder::NEAREST_CENTROID_CHAIN;
     uint32_t saq_bits_per_dimension = 3;
-    float saq_pruning_significance = 0.1f;
+    float saq_pruning_significance = 0.01f;
+    bool saq_codes_around_leaf_centroids = false; // F32 or PCA_LVQ8 centroids (not serialized)
     // Runs the parallel loops (not owned, not serialized). nullptr: the index creates a default
     // one.
     ParallelExecutor* executor = nullptr;
@@ -891,15 +892,26 @@ class IVFUtils : public skmeans::AllocatorHolder {
             const SAQQuantizer saq_quantizer(num_dimensions);
             std::unique_ptr<SAQEncodingScratch> saq_scratch;
             std::unique_ptr<float[]> sketch_domain_row;
+            std::unique_ptr<float[]> decoded_leaf_centroid;
             if constexpr (Q == SAQ) {
                 saq_scratch = std::make_unique<SAQEncodingScratch>(num_dimensions);
                 if (sketch_rows != nullptr) {
                     sketch_domain_row.reset(new float[sketch_quantizer.num_dimensions]);
                 }
+                if (ivf.saq_codes_around_leaf_centroids) {
+                    decoded_leaf_centroid.reset(new float[num_dimensions]);
+                }
             }
             for (size_t cluster_idx = begin; cluster_idx < end; cluster_idx++) {
                 const auto cluster_size = kmeans_result.assignments[cluster_idx].size();
                 auto& cluster = ivf.clusters[cluster_idx];
+                // The centroid as stored: the search ranks the cluster by it
+                const float* leaf_centroid =
+                    decoded_leaf_centroid
+                        ? ivf.centroids.GetF32CentroidPtr(
+                              static_cast<uint32_t>(cluster_idx), decoded_leaf_centroid.get()
+                          )
+                        : nullptr;
 
                 for (size_t pos = 0; pos < cluster_size; pos++) {
                     const auto emb_idx = kmeans_result.assignments[cluster_idx][pos];
@@ -919,7 +931,8 @@ class IVFUtils : public skmeans::AllocatorHolder {
                             source_data + (emb_idx * num_dimensions),
                             ivf.saq_model,
                             tmp + (pos * values_per_embedding),
-                            *saq_scratch
+                            *saq_scratch,
+                            leaf_centroid
                         );
                     } else if constexpr (Q == U8) {
                         ScalarQuantizer<Q> quantizer(num_dimensions);
@@ -1029,7 +1042,8 @@ class IVFUtils : public skmeans::AllocatorHolder {
                         cluster.max_capacity,
                         model,
                         query,
-                        query.GetResidualSquaredNorm(),
+                        index.saq_codes_around_leaf_centroids ? cluster_distances[cluster_id]
+                                                              : query.GetResidualSquaredNorm(),
                         estimates.get()
                     );
                     for (uint32_t position = 0; position < cluster.used_capacity; ++position) {
@@ -1272,14 +1286,23 @@ class IVFUtils : public skmeans::AllocatorHolder {
             const SAQQuantizer saq_quantizer(d);
             std::unique_ptr<SAQEncodingScratch> saq_scratch;
             std::unique_ptr<float[]> sketch_domain_row;
+            std::unique_ptr<float[]> decoded_leaf_centroid;
             if constexpr (Q == SAQ) {
                 saq_scratch = std::make_unique<SAQEncodingScratch>(d);
                 if (sketch_rows != nullptr) {
                     sketch_domain_row.reset(new float[sketch_quantizer.num_dimensions]);
                 }
+                if (ivf.saq_codes_around_leaf_centroids) {
+                    decoded_leaf_centroid.reset(new float[d]);
+                }
             }
             for (size_t r = begin; r < end; r++) {
                 const ClusterAppendRange& range = ranges[r];
+                const float* leaf_centroid = decoded_leaf_centroid
+                                                 ? ivf.centroids.GetF32CentroidPtr(
+                                                       range.cluster_id, decoded_leaf_centroid.get()
+                                                   )
+                                                 : nullptr;
                 for (uint32_t j = 0; j < range.num_rows; j++) {
                     const uint32_t row = rows_by_cluster[range.first_row + j];
                     ids[j] = row_ids[row];
@@ -1295,7 +1318,8 @@ class IVFUtils : public skmeans::AllocatorHolder {
                             embeddings + row * d,
                             ivf.saq_model,
                             rows + j * values_per_embedding,
-                            *saq_scratch
+                            *saq_scratch,
+                            leaf_centroid
                         );
                     } else if constexpr (Q == U8) {
                         quantizer.QuantizeEmbedding(
@@ -1512,10 +1536,18 @@ inline void GetEmbeddingsFromIndexByRowIdsImpl(
     std::unique_ptr<data_t[]> embedding(new data_t[index.GetValuesPerEmbedding()]);
     const ClusterFormat<Q> cluster_format = index.GetClusterFormat();
     const SAQQuantizer saq_quantizer(d);
+    std::unique_ptr<float[]> decoded_leaf_centroid;
+    if (index.saq_codes_around_leaf_centroids) {
+        decoded_leaf_centroid.reset(new float[d]);
+    }
     size_t next = 0;
     while (next < rows_by_cluster.size()) {
         const uint32_t cluster_id = locations[rows_by_cluster[next]].first;
         const auto& cluster = index.clusters[cluster_id];
+        const float* leaf_centroid =
+            decoded_leaf_centroid
+                ? index.centroids.GetF32CentroidPtr(cluster_id, decoded_leaf_centroid.get())
+                : nullptr;
         const bool from_cluster_source = !cluster.data;
         const data_t* data = cluster.data.get();
         size_t stride = cluster.max_capacity;
@@ -1534,7 +1566,9 @@ inline void GetEmbeddingsFromIndexByRowIdsImpl(
                 data, stride, cluster_format, locations[i].second, embedding.get()
             );
             if constexpr (Q == SAQ) {
-                saq_quantizer.DecodeEmbedding(embedding.get(), index.saq_model, out + i * d);
+                saq_quantizer.DecodeEmbedding(
+                    embedding.get(), index.saq_model, out + i * d, leaf_centroid
+                );
             } else if constexpr (Q == U8) {
                 quantizer.DequantizeEmbedding(
                     embedding.get(), index.quantization_base, index.quantization_scale, out + i * d
@@ -1574,8 +1608,15 @@ inline uint32_t QuantizeAndAppend(
     if constexpr (Q == SAQ) {
         std::unique_ptr<uint8_t[]> encoded(new uint8_t[index.GetValuesPerEmbedding()]);
         SAQEncodingScratch scratch(index.num_dimensions);
+        std::unique_ptr<float[]> decoded_leaf_centroid;
+        const float* leaf_centroid = nullptr;
+        if (index.saq_codes_around_leaf_centroids) {
+            decoded_leaf_centroid.reset(new float[index.num_dimensions]);
+            leaf_centroid =
+                index.centroids.GetF32CentroidPtr(cluster.id, decoded_leaf_centroid.get());
+        }
         SAQQuantizer(index.num_dimensions)
-            .EncodeEmbedding(embedding, index.saq_model, encoded.get(), scratch);
+            .EncodeEmbedding(embedding, index.saq_model, encoded.get(), scratch, leaf_centroid);
         return cluster.AppendEmbedding(row_id, encoded.get(), sketch_row.get());
     } else if constexpr (Q == U8) {
         std::unique_ptr<pdx_data_t<Q>[]> quantized(new pdx_data_t<Q>[index.num_dimensions]);

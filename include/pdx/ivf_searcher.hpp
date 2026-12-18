@@ -99,12 +99,8 @@ class PDXearch {
 
     void SetClusterSketchCheck(ClusterSketchCheck check) { cluster_sketch_check = check; }
 
-    void SetClusterAccessOrder(const std::vector<uint32_t>& cluster_indexes) {
-        cluster_access_order_size = cluster_indexes.size();
-        cluster_indices_in_access_order.reset(new uint32_t[cluster_indexes.size()]);
-        std::copy(
-            cluster_indexes.begin(), cluster_indexes.end(), cluster_indices_in_access_order.get()
-        );
+    void SetClusterAccessOrder(ClustersAccessOrder clusters_access_order) {
+        preset_clusters_access_order = std::move(clusters_access_order);
     }
 
   protected:
@@ -112,9 +108,8 @@ class PDXearch {
     size_t ivf_nprobe = 0;
     ClusterSketchCheck cluster_sketch_check = ClusterSketchCheck::WHEN_CLUSTER_NOT_CACHED;
 
-    // Prioritized list of indices of the clusters to probe. E.g., [0, 2, 1].
-    std::unique_ptr<uint32_t[]> cluster_indices_in_access_order;
-    size_t cluster_access_order_size = 0;
+    // The order Search() probes the clusters in, when set
+    ClustersAccessOrder preset_clusters_access_order;
 
     size_t ClustersToVisit() const {
         return (ivf_nprobe == 0 || ivf_nprobe > pdx_data.num_clusters) ? pdx_data.num_clusters
@@ -246,15 +241,15 @@ class PDXearch {
         const index_t& data,
         size_t nprobe,
         uint32_t* clusters_indices,
+        float* distances_to_centroids,
         const CentroidRankingQuery* ranking_query = nullptr
     ) {
         PDX_PROFILE_SCOPE("Search/GetClustersAccessOrderIVF");
-        std::unique_ptr<float[]> distances_to_centroids(new float[data.num_clusters]);
         data.centroids.ComputeApproximateDistancesToCentroids(
-            query, ranking_query, distances_to_centroids.get()
+            query, ranking_query, distances_to_centroids
         );
         std::iota(clusters_indices, clusters_indices + data.num_clusters, static_cast<uint32_t>(0));
-        const CentroidDistanceComparator nearest_first{distances_to_centroids.get()};
+        const CentroidDistanceComparator nearest_first{distances_to_centroids};
         if (nprobe >= data.num_clusters) {
             std::sort(clusters_indices, clusters_indices + data.num_clusters, nearest_first);
         } else {
@@ -841,14 +836,6 @@ class PDXearch {
         top_k_heap.PublishKthDistance(k);
     }
 
-    void GetClustersAccessOrderRandom() {
-        std::iota(
-            cluster_indices_in_access_order.get(),
-            cluster_indices_in_access_order.get() + pdx_data.num_clusters,
-            0
-        );
-    }
-
   public:
     [[nodiscard]] static std::vector<KNNCandidate> BuildResultSetFromHeap(uint32_t k, Heap& heap) {
         return ::PDX::BuildResultSetFromHeap(k, heap);
@@ -862,9 +849,7 @@ class PDXearch {
         IterativeSearch(IterativeSearch&&) noexcept = default;
 
         size_t Next(size_t n_clusters) override {
-            if (distances_to_centroids) {
-                EnsureClustersOrder(n_probed_clusters + std::min(n_clusters, ClustersRemaining()));
-            }
+            EnsureClustersOrder(n_probed_clusters + std::min(n_clusters, ClustersRemaining()));
             size_t n_probed_this_call = 0;
             for (; n_probed_this_call < n_clusters && n_probed_clusters < queued_clusters_size;
                  ++n_probed_this_call, ++n_probed_clusters) {
@@ -893,25 +878,25 @@ class PDXearch {
             : searcher(&searcher), top_k_heap(&top_k_heap), k(k), evaluator(evaluator) {}
 
         void EnsureClustersOrder(size_t num_clusters_needed) {
-            if (num_clusters_needed <= num_ordered_clusters) {
+            if (num_clusters_needed <= num_ranked_clusters) {
                 return;
             }
             const size_t target = std::min(
-                std::max(num_clusters_needed, 2 * num_ordered_clusters), queued_clusters_size
+                std::max(num_clusters_needed, 2 * num_ranked_clusters), queued_clusters_size
             );
             const CentroidDistanceComparator nearest_first{distances_to_centroids.get()};
             uint32_t* queue = queued_clusters.get();
             if (target == queued_clusters_size) {
-                std::sort(queue + num_ordered_clusters, queue + target, nearest_first);
+                std::sort(queue + num_ranked_clusters, queue + target, nearest_first);
             } else {
                 std::partial_sort(
-                    queue + num_ordered_clusters,
+                    queue + num_ranked_clusters,
                     queue + target,
                     queue + queued_clusters_size,
                     nearest_first
                 );
             }
-            num_ordered_clusters = target;
+            num_ranked_clusters = target;
         }
 
         // Whether the cluster's sketch proves that none of its rows can enter the heap (then the
@@ -1049,7 +1034,9 @@ class PDXearch {
                     FILTERED && static_cast<float>(passing_tuples) <
                                     SAQ_PRUNING_START_MAX_PASSING_FRACTION *
                                         static_cast<float>(cluster.used_capacity);
-                const float query_squared_distance = saq_query->GetResidualSquaredNorm();
+                const float query_squared_distance = s.pdx_data.saq_codes_around_leaf_centroids
+                                                         ? distances_to_centroids[cluster_id]
+                                                         : saq_query->GetResidualSquaredNorm();
                 // NOLINTNEXTLINE(bugprone-branch-clone)
                 if (top_k_heap->kth_distance.load(std::memory_order_relaxed) ==
                         TopKHeap::NOT_FULL_KTH_DISTANCE &&
@@ -1191,7 +1178,7 @@ class PDXearch {
         size_t queued_clusters_size = 0;
         size_t n_probed_clusters = 0;
         std::unique_ptr<float[]> distances_to_centroids;
-        size_t num_ordered_clusters = 0;
+        size_t num_ranked_clusters = 0;
         std::unique_ptr<distance_t[]> pruning_distances;
         std::unique_ptr<uint32_t[]> pruning_positions;
     };
@@ -1204,7 +1191,7 @@ class PDXearch {
         uint32_t k,
         TopKHeap& top_k_heap,
         bool is_query_transformed = false,
-        const uint32_t* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) {
@@ -1213,7 +1200,7 @@ class PDXearch {
             search_cursor,
             raw_query,
             is_query_transformed,
-            pdx_data.num_clusters,
+            /*num_clusters_to_probe=*/std::nullopt,
             clusters_access_order,
             ranking_query,
             sketch_query_table
@@ -1227,7 +1214,7 @@ class PDXearch {
         std::unique_ptr<PredicateEvaluator> evaluator,
         TopKHeap& top_k_heap,
         bool is_query_transformed = false,
-        const uint32_t* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) {
@@ -1238,7 +1225,7 @@ class PDXearch {
             search_cursor,
             raw_query,
             is_query_transformed,
-            pdx_data.num_clusters,
+            /*num_clusters_to_probe=*/std::nullopt,
             clusters_access_order,
             ranking_query,
             sketch_query_table
@@ -1254,7 +1241,7 @@ class PDXearch {
         const PredicateEvaluator& evaluator,
         TopKHeap& top_k_heap,
         bool is_query_transformed = false,
-        const uint32_t* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) {
@@ -1263,7 +1250,7 @@ class PDXearch {
             search_cursor,
             raw_query,
             is_query_transformed,
-            pdx_data.num_clusters,
+            /*num_clusters_to_probe=*/std::nullopt,
             clusters_access_order,
             ranking_query,
             sketch_query_table
@@ -1272,19 +1259,22 @@ class PDXearch {
     }
 
     // All clusters, nearest centroid to the query first. Searches of the same query can share it.
-    [[nodiscard]] std::vector<uint32_t> GetClustersAccessOrder(
+    [[nodiscard]] ClustersAccessOrder GetClustersAccessOrder(
         const float* PDX_RESTRICT raw_query,
         bool is_query_transformed = false,
         const CentroidRankingQuery* ranking_query = nullptr
     ) {
         std::unique_ptr<float[]> query(new float[pdx_data.num_dimensions]);
         TransformQuery(raw_query, is_query_transformed, query.get());
-        std::vector<uint32_t> clusters_access_order(pdx_data.num_clusters);
+        ClustersAccessOrder clusters_access_order;
+        clusters_access_order.cluster_ids.resize(pdx_data.num_clusters);
+        clusters_access_order.distances_to_centroids.resize(pdx_data.num_clusters);
         GetClustersAccessOrderIVF(
             query.get(),
             pdx_data,
             pdx_data.num_clusters,
-            clusters_access_order.data(),
+            clusters_access_order.cluster_ids.data(),
+            clusters_access_order.distances_to_centroids.data(),
             ranking_query
         );
         return clusters_access_order;
@@ -1340,8 +1330,8 @@ class PDXearch {
         IterativeSearch<FILTERED>& search_cursor,
         const float* PDX_RESTRICT raw_query,
         bool is_query_transformed,
-        size_t n_clusters_to_rank,
-        const uint32_t* preset_clusters_access_order = nullptr,
+        std::optional<size_t> num_clusters_to_probe,
+        const ClustersAccessOrder* preset_clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) {
@@ -1387,16 +1377,45 @@ class PDXearch {
 
         // Rank (or copy) the clusters to probe, then drop in place the ones that cannot contribute
         search_cursor.queued_clusters.reset(new uint32_t[pdx_data.num_clusters]);
+        search_cursor.distances_to_centroids.reset(new float[pdx_data.num_clusters]);
+        size_t num_clusters_in_queue = pdx_data.num_clusters;
         // IVFTree path: Meso-clusters help determine access order to leaf clusters
         if (preset_clusters_access_order) {
+            const std::vector<uint32_t>& preset_cluster_ids =
+                preset_clusters_access_order->cluster_ids;
+            if (preset_clusters_access_order->distances_to_centroids.size() !=
+                pdx_data.num_clusters) {
+                throw std::invalid_argument(
+                    "ClustersAccessOrder of " +
+                    std::to_string(preset_clusters_access_order->distances_to_centroids.size()) +
+                    " clusters, the index has " + std::to_string(pdx_data.num_clusters)
+                );
+            }
+            num_clusters_in_queue = std::min(
+                preset_cluster_ids.size(), num_clusters_to_probe.value_or(preset_cluster_ids.size())
+            );
             std::copy(
-                preset_clusters_access_order,
-                preset_clusters_access_order + n_clusters_to_rank,
+                preset_cluster_ids.begin(),
+                preset_cluster_ids.begin() + static_cast<std::ptrdiff_t>(num_clusters_in_queue),
                 search_cursor.queued_clusters.get()
             );
-        } else if (n_clusters_to_rank == pdx_data.num_clusters) {
-            // Next() orders the queue as far as it probes
-            search_cursor.distances_to_centroids.reset(new float[pdx_data.num_clusters]);
+            std::copy(
+                preset_clusters_access_order->distances_to_centroids.begin(),
+                preset_clusters_access_order->distances_to_centroids.end(),
+                search_cursor.distances_to_centroids.get()
+            );
+        } else if (num_clusters_to_probe) {
+            num_clusters_in_queue = std::min(*num_clusters_to_probe, num_clusters_in_queue);
+            GetClustersAccessOrderIVF(
+                search_cursor.query.get(),
+                pdx_data,
+                num_clusters_in_queue,
+                search_cursor.queued_clusters.get(),
+                search_cursor.distances_to_centroids.get(),
+                ranking_query
+            );
+        } else {
+            // Next() ranks the queue as far as it probes
             pdx_data.centroids.ComputeApproximateDistancesToCentroids(
                 search_cursor.query.get(), ranking_query, search_cursor.distances_to_centroids.get()
             );
@@ -1405,17 +1424,9 @@ class PDXearch {
                 search_cursor.queued_clusters.get() + pdx_data.num_clusters,
                 static_cast<uint32_t>(0)
             );
-        } else {
-            GetClustersAccessOrderIVF(
-                search_cursor.query.get(),
-                pdx_data,
-                n_clusters_to_rank,
-                search_cursor.queued_clusters.get(),
-                ranking_query
-            );
         }
         search_cursor.queued_clusters_size = 0;
-        for (size_t i = 0; i < n_clusters_to_rank; i++) {
+        for (size_t i = 0; i < num_clusters_in_queue; i++) {
             const uint32_t cluster_id = search_cursor.queued_clusters[i];
             if (pdx_data.clusters[cluster_id].num_embeddings == 0) {
                 continue;
@@ -1426,6 +1437,9 @@ class PDXearch {
                 }
             }
             search_cursor.queued_clusters[search_cursor.queued_clusters_size++] = cluster_id;
+        }
+        if (preset_clusters_access_order || num_clusters_to_probe) {
+            search_cursor.num_ranked_clusters = search_cursor.queued_clusters_size;
         }
 
         size_t buffer_size = pdx_data.max_cluster_capacity;
@@ -1445,18 +1459,13 @@ class PDXearch {
     ) {
         TopKHeap top_k_heap{};
         IterativeSearch<false> search_cursor(*this, k, top_k_heap, nullptr);
-        size_t clusters_to_visit = ClustersToVisit();
-        const uint32_t* preset_clusters_access_order = nullptr;
-        if (cluster_indices_in_access_order) {
-            clusters_to_visit = std::min(clusters_to_visit, cluster_access_order_size);
-            preset_clusters_access_order = cluster_indices_in_access_order.get();
-        }
         InitializeSearchCursor(
             search_cursor,
             raw_query,
             is_query_transformed,
-            clusters_to_visit,
-            preset_clusters_access_order
+            ClustersToVisit(),
+            preset_clusters_access_order.cluster_ids.empty() ? nullptr
+                                                             : &preset_clusters_access_order
         );
         search_cursor.Next(search_cursor.ClustersRemaining());
         return BuildResultSetFromHeap(k, top_k_heap.heap);

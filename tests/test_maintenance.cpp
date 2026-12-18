@@ -31,7 +31,7 @@ void ForIndexType(const std::string& index_type, F&& f) {
         f(Tag<PDX::PDXTreeIndexF32>{});
     } else if (index_type == "pdx_tree_u8") {
         f(Tag<PDX::PDXTreeIndexU8>{});
-    } else if (index_type == "pdx_saq3" || index_type == "pdx_saq4") {
+    } else if (TestUtils::IsSAQIndexType(index_type)) {
         f(Tag<PDX::PDXIndexSAQ>{});
     } else {
         FAIL() << "Unknown index type: " << index_type;
@@ -43,6 +43,11 @@ const std::string& IndexType() {
     return ::testing::WithParamInterface<std::string>::GetParam();
 }
 
+// The tests of splits and merges skip it: its rows never move between clusters
+bool IndexTypeHasCodesAroundLeafCentroids() {
+    return IndexType() == "pdx_saq4_leaf";
+}
+
 // The least exhaustive recall of each index type on uniform rows, which PCA can't compact for SAQ
 const std::map<std::string, float> MIN_EXHAUSTIVE_RECALL = {
     {"pdx_f32", 0.9f},
@@ -51,6 +56,7 @@ const std::map<std::string, float> MIN_EXHAUSTIVE_RECALL = {
     {"pdx_tree_u8", 0.9f},
     {"pdx_saq3", 0.25f},
     {"pdx_saq4", 0.55f},
+    {"pdx_saq4_leaf", 0.55f},
 };
 
 PDX::PDXIndexConfig MakeConfig(size_t d) {
@@ -62,7 +68,7 @@ PDX::PDXIndexConfig MakeConfig(size_t d) {
         .sampling_fraction = 1.0f,
         .hierarchical_indexing = true,
     };
-    config.saq_bits_per_dimension = TestUtils::GetSAQBitsPerDimension(IndexType());
+    TestUtils::ApplySAQIndexType(IndexType(), config);
     return config;
 }
 
@@ -339,12 +345,18 @@ TEST_P(MaintenanceTest, FilteredSearchExcludesDeleted) {
 }
 
 TEST_P(MaintenanceTest, InsertDenseRegionForcesSplit) {
+    if (IndexTypeHasCodesAroundLeafCentroids()) {
+        GTEST_SKIP();
+    }
     ForIndexType(GetParam(), [](auto tag) {
         RunInsertDenseRegionForcesSplit<typename decltype(tag)::type>();
     });
 }
 
 TEST_P(MaintenanceTest, DeleteUntilMerge) {
+    if (IndexTypeHasCodesAroundLeafCentroids()) {
+        GTEST_SKIP();
+    }
     ForIndexType(GetParam(), [](auto tag) { RunDeleteUntilMerge<typename decltype(tag)::type>(); });
 }
 
@@ -634,6 +646,9 @@ TEST_P(MaintenanceTest, AppendDuplicatesCreatesNoEmptyCluster) {
 }
 
 TEST_P(MaintenanceTest, AppendsSplitAtMaxClusterSize) {
+    if (IndexTypeHasCodesAroundLeafCentroids()) {
+        GTEST_SKIP();
+    }
     ForIndexType(GetParam(), [](auto tag) {
         RunAppendsSplitAtMaxClusterSize<typename decltype(tag)::type>();
     });
@@ -760,6 +775,9 @@ void RunBulkAppendSplitsAtMaxClusterSize() {
 }
 
 TEST_P(MaintenanceTest, BulkAppendSplitsAtMaxClusterSize) {
+    if (IndexTypeHasCodesAroundLeafCentroids()) {
+        GTEST_SKIP();
+    }
     ForIndexType(GetParam(), [](auto tag) {
         RunBulkAppendSplitsAtMaxClusterSize<typename decltype(tag)::type>();
     });
@@ -835,6 +853,9 @@ void RunDeleteOnlyRowOfCluster() {
 }
 
 TEST_P(MaintenanceTest, DeleteOnlyRowOfCluster) {
+    if (IndexTypeHasCodesAroundLeafCentroids()) {
+        GTEST_SKIP();
+    }
     ForIndexType(GetParam(), [](auto tag) {
         RunDeleteOnlyRowOfCluster<typename decltype(tag)::type>();
     });
@@ -854,7 +875,7 @@ std::vector<float> UniformEmbeddings(size_t n, size_t d) {
 constexpr size_t RESTRIDE_D = 202;
 
 // Test 20: A build that expects no appends gives each cluster one free slot, and appends grow its
-// clusters up to max_cluster_size
+// clusters up to max_cluster_size; past it with codes around leaf centroids, whose rows never move
 template <typename IndexT>
 void RunBuildWithoutAppendHeadroom() {
     constexpr size_t n_build = 2048;
@@ -867,6 +888,7 @@ void RunBuildWithoutAppendHeadroom() {
     config.expect_appends = false;
     IndexT index(config);
     index.BuildIndex(data.data(), n_build);
+    const uint32_t num_built_clusters = index.GetNumClusters();
     for (const auto& cluster : index.GetSearcher().pdx_data.clusters) {
         EXPECT_EQ(cluster.max_capacity, cluster.num_embeddings + 1);
     }
@@ -881,7 +903,11 @@ void RunBuildWithoutAppendHeadroom() {
     }
     index.BulkAppend(row_ids.data(), data.data() + row_ids[0] * RESTRIDE_D, row_ids.size());
     ExpectIndexHoldsExactly(index, n_total);
-    EXPECT_LE(LargestClusterSize(index), max_cluster_size);
+    if (index.HasCodesAroundLeafCentroids()) {
+        EXPECT_EQ(index.GetNumClusters(), num_built_clusters);
+    } else {
+        EXPECT_LE(LargestClusterSize(index), max_cluster_size);
+    }
 }
 
 TEST_P(MaintenanceTest, BuildWithoutAppendHeadroom) {
@@ -960,6 +986,9 @@ void RunShrinkToFit() {
 }
 
 TEST_P(MaintenanceTest, ShrinkToFit) {
+    if (IndexTypeHasCodesAroundLeafCentroids()) {
+        GTEST_SKIP();
+    }
     ForIndexType(GetParam(), [](auto tag) { RunShrinkToFit<typename decltype(tag)::type>(); });
 }
 
@@ -1000,6 +1029,9 @@ void RunSplitsAndMergesKeepStoredRows() {
 }
 
 TEST_P(MaintenanceTest, SplitsAndMergesKeepStoredRows) {
+    if (IndexTypeHasCodesAroundLeafCentroids()) {
+        GTEST_SKIP();
+    }
     ForIndexType(GetParam(), [](auto tag) {
         RunSplitsAndMergesKeepStoredRows<typename decltype(tag)::type>();
     });
@@ -1054,6 +1086,9 @@ void RunLogicalDeleteThenCheckClustersHealth() {
 }
 
 TEST_P(MaintenanceTest, LogicalDeleteThenCheckClustersHealth) {
+    if (IndexTypeHasCodesAroundLeafCentroids()) {
+        GTEST_SKIP();
+    }
     ForIndexType(GetParam(), [](auto tag) {
         RunLogicalDeleteThenCheckClustersHealth<typename decltype(tag)::type>();
     });
@@ -1062,7 +1097,15 @@ TEST_P(MaintenanceTest, LogicalDeleteThenCheckClustersHealth) {
 INSTANTIATE_TEST_SUITE_P(
     AllIndexTypes,
     MaintenanceTest,
-    ::testing::Values("pdx_f32", "pdx_u8", "pdx_tree_f32", "pdx_tree_u8", "pdx_saq3", "pdx_saq4"),
+    ::testing::Values(
+        "pdx_f32",
+        "pdx_u8",
+        "pdx_tree_f32",
+        "pdx_tree_u8",
+        "pdx_saq3",
+        "pdx_saq4",
+        "pdx_saq4_leaf"
+    ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
 

@@ -25,6 +25,7 @@ const std::map<std::string, float> SHARED_HEAP_MIN_RECALL = {
     {"pdx_tree_u8", 0.9f},
     {"pdx_saq3", 0.40f},
     {"pdx_saq4", 0.70f},
+    {"pdx_saq4_leaf", 0.70f},
 };
 static constexpr size_t N_QUERIES = 20;
 
@@ -43,7 +44,7 @@ void ForIndexType(const std::string& index_type, F&& f) {
         f(Tag<PDX::PDXTreeIndexF32>{});
     } else if (index_type == "pdx_tree_u8") {
         f(Tag<PDX::PDXTreeIndexU8>{});
-    } else if (index_type == "pdx_saq3" || index_type == "pdx_saq4") {
+    } else if (TestUtils::IsSAQIndexType(index_type)) {
         f(Tag<PDX::PDXIndexSAQ>{});
     } else {
         FAIL() << "Unknown index type: " << index_type;
@@ -135,7 +136,7 @@ TEST_P(IterativeSearchTest, SharedClustersAccessOrderMatchesOwnRanking) {
     for (size_t q = 0; q < N_QUERIES; ++q) {
         const float* query = data.queries.data() + q * D;
         const auto clusters_access_order = index->GetClustersAccessOrder(query);
-        ASSERT_EQ(clusters_access_order.size(), index->GetNumClusters());
+        ASSERT_EQ(clusters_access_order.cluster_ids.size(), index->GetNumClusters());
         for (const std::vector<size_t>* filter :
              {static_cast<const std::vector<size_t>*>(nullptr), &passing}) {
             PDX::TopKHeap own_top_k_heap;
@@ -183,7 +184,7 @@ TEST_P(IterativeSearchTest, SharedEvaluatorMatchesPassingRowIds) {
     }
 }
 
-// GetClustersAccessOrder is GetDistancesToCentroids sorted.
+// GetClustersAccessOrder carries GetDistancesToCentroids, and its clusters sorted by them.
 TEST_P(IterativeSearchTest, DistancesToCentroidsSortToTheAccessOrder) {
     auto data = TestUtils::LoadTestData(D);
     auto index = TestUtils::BuildIndex(GetParam(), data.train.data(), TestUtils::N_TRAIN, D);
@@ -192,8 +193,10 @@ TEST_P(IterativeSearchTest, DistancesToCentroidsSortToTheAccessOrder) {
         const float* query = data.queries.data() + q * D;
         index->GetDistancesToCentroids(query, false, distances.data());
         const auto clusters_access_order = index->GetClustersAccessOrder(query);
-        for (size_t i = 1; i < clusters_access_order.size(); i++) {
-            EXPECT_LE(distances[clusters_access_order[i - 1]], distances[clusters_access_order[i]]);
+        EXPECT_EQ(clusters_access_order.distances_to_centroids, distances);
+        const std::vector<uint32_t>& cluster_ids = clusters_access_order.cluster_ids;
+        for (size_t i = 1; i < cluster_ids.size(); i++) {
+            EXPECT_LE(distances[cluster_ids[i - 1]], distances[cluster_ids[i]]);
         }
     }
 }
@@ -357,8 +360,7 @@ void RunSharedHeapAcrossPartitions() {
         .sampling_fraction = 1.0f,
         .hierarchical_indexing = true,
     };
-    config.saq_bits_per_dimension =
-        TestUtils::GetSAQBitsPerDimension(::testing::WithParamInterface<std::string>::GetParam());
+    TestUtils::ApplySAQIndexType(::testing::WithParamInterface<std::string>::GetParam(), config);
     std::vector<std::unique_ptr<IndexT>> parts;
     parts.reserve(N_PARTS);
     for (size_t p = 0; p < N_PARTS; ++p) {
@@ -500,7 +502,15 @@ TEST_P(IterativeSearchTest, NProbeOneProbesExactlyOneCluster) {
 INSTANTIATE_TEST_SUITE_P(
     AllIndexTypes,
     IterativeSearchTest,
-    ::testing::Values("pdx_f32", "pdx_u8", "pdx_tree_f32", "pdx_tree_u8", "pdx_saq3", "pdx_saq4"),
+    ::testing::Values(
+        "pdx_f32",
+        "pdx_u8",
+        "pdx_tree_f32",
+        "pdx_tree_u8",
+        "pdx_saq3",
+        "pdx_saq4",
+        "pdx_saq4_leaf"
+    ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
 
@@ -535,7 +545,7 @@ TEST_P(VanillaIterativeSearchTest, SplitProbeBudgetMatchesSingleShotNProbe) {
 INSTANTIATE_TEST_SUITE_P(
     VanillaIndexTypes,
     VanillaIterativeSearchTest,
-    ::testing::Values("pdx_f32", "pdx_u8", "pdx_saq3", "pdx_saq4"),
+    ::testing::Values("pdx_f32", "pdx_u8", "pdx_saq3", "pdx_saq4", "pdx_saq4_leaf"),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
 

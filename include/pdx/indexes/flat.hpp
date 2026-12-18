@@ -188,7 +188,7 @@ class FlatIndex : public IPDXIndex {
         TopKHeap& top_k_heap,
         const std::vector<size_t>* passing_row_ids,
         bool is_query_transformed = false,
-        const std::vector<uint32_t>* /*clusters_access_order*/ = nullptr,
+        const ClustersAccessOrder* /*clusters_access_order*/ = nullptr,
         const CentroidRankingQuery* /*ranking_query*/ = nullptr,
         const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr
     ) const override {
@@ -230,7 +230,7 @@ class FlatIndex : public IPDXIndex {
         TopKHeap& top_k_heap,
         const PredicateEvaluator& evaluator,
         bool is_query_transformed = false,
-        const std::vector<uint32_t>* /*clusters_access_order*/ = nullptr,
+        const ClustersAccessOrder* /*clusters_access_order*/ = nullptr,
         const CentroidRankingQuery* /*ranking_query*/ = nullptr,
         const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr
     ) const override {
@@ -276,12 +276,18 @@ class FlatIndex : public IPDXIndex {
     }
 
     // Its one cluster.
-    std::vector<uint32_t> GetClustersAccessOrder(
-        const float*,
-        bool = false,
-        const CentroidRankingQuery* = nullptr
+    ClustersAccessOrder GetClustersAccessOrder(
+        const float* query_embedding,
+        bool is_query_transformed = false,
+        const CentroidRankingQuery* /*ranking_query*/ = nullptr
     ) const override {
-        return {0};
+        ClustersAccessOrder clusters_access_order{{0}, std::vector<float>(1)};
+        searcher->GetDistancesToCentroids(
+            query_embedding,
+            is_query_transformed,
+            clusters_access_order.distances_to_centroids.data()
+        );
+        return clusters_access_order;
     }
 
     void SetNProbe(uint32_t) override {}

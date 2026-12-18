@@ -65,6 +65,11 @@ class PDXTreeIndex : public IPDXIndex {
         if (config.centroid_quantization == CentroidQuantization::PCA_LVQ8) {
             throw std::invalid_argument("PDXTreeIndex: PCA_LVQ8 centroids are for SAQ indexes");
         }
+        if (config.saq_codes_around_leaf_centroids) {
+            throw std::invalid_argument(
+                "PDXTreeIndex: codes around leaf centroids are for SAQ indexes"
+            );
+        }
         BindExecutor(config);
         SetAllocator(config.allocator);
         index.SetAllocator(config.allocator);
@@ -83,6 +88,11 @@ class PDXTreeIndex : public IPDXIndex {
         }
         if (config.centroid_quantization == CentroidQuantization::PCA_LVQ8) {
             throw std::invalid_argument("PDXTreeIndex: PCA_LVQ8 centroids are for SAQ indexes");
+        }
+        if (config.saq_codes_around_leaf_centroids) {
+            throw std::invalid_argument(
+                "PDXTreeIndex: codes around leaf centroids are for SAQ indexes"
+            );
         }
         BindExecutor(config);
         SetAllocator(config.allocator);
@@ -152,11 +162,16 @@ class PDXTreeIndex : public IPDXIndex {
             auto top_level_results =
                 top_level_searcher->Search(query_embedding, searcher->GetNProbe());
 
-            std::vector<uint32_t> top_level_indexes(top_level_results.size());
+            ClustersAccessOrder clusters_access_order;
+            clusters_access_order.cluster_ids.resize(top_level_results.size());
+            clusters_access_order.distances_to_centroids.resize(GetNumClusters());
             for (size_t i = 0; i < top_level_results.size(); i++) {
-                top_level_indexes[i] = top_level_results[i].index;
+                const uint32_t cluster_id = top_level_results[i].index;
+                clusters_access_order.cluster_ids[i] = cluster_id;
+                clusters_access_order.distances_to_centroids[cluster_id] =
+                    top_level_results[i].distance;
             }
-            searcher->SetClusterAccessOrder(top_level_indexes);
+            searcher->SetClusterAccessOrder(std::move(clusters_access_order));
         }
 
         {
@@ -185,12 +200,10 @@ class PDXTreeIndex : public IPDXIndex {
         TopKHeap& top_k_heap,
         const std::vector<size_t>* passing_row_ids,
         bool is_query_transformed = false,
-        const std::vector<uint32_t>* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr
     ) const override {
-        const uint32_t* preset_clusters_access_order =
-            clusters_access_order ? clusters_access_order->data() : nullptr;
         if (!passing_row_ids) {
             return std::make_unique<typename PDXearch<Q>::template IterativeSearch<false>>(
                 searcher->BeginIterativeSearch(
@@ -198,7 +211,7 @@ class PDXTreeIndex : public IPDXIndex {
                     knn,
                     top_k_heap,
                     is_query_transformed,
-                    preset_clusters_access_order,
+                    clusters_access_order,
                     ranking_query
                 )
             );
@@ -212,7 +225,7 @@ class PDXTreeIndex : public IPDXIndex {
                 std::move(evaluator),
                 top_k_heap,
                 is_query_transformed,
-                preset_clusters_access_order,
+                clusters_access_order,
                 ranking_query
             )
         );
@@ -230,7 +243,7 @@ class PDXTreeIndex : public IPDXIndex {
         TopKHeap& top_k_heap,
         const PredicateEvaluator& evaluator,
         bool is_query_transformed = false,
-        const std::vector<uint32_t>* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr
     ) const override {
@@ -241,7 +254,7 @@ class PDXTreeIndex : public IPDXIndex {
                 evaluator,
                 top_k_heap,
                 is_query_transformed,
-                clusters_access_order ? clusters_access_order->data() : nullptr,
+                clusters_access_order,
                 ranking_query
             )
         );
@@ -270,7 +283,7 @@ class PDXTreeIndex : public IPDXIndex {
         );
     }
 
-    std::vector<uint32_t> GetClustersAccessOrder(
+    ClustersAccessOrder GetClustersAccessOrder(
         const float* query_embedding,
         bool is_query_transformed = false,
         const CentroidRankingQuery* ranking_query = nullptr
