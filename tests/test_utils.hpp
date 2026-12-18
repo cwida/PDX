@@ -37,7 +37,13 @@ inline uint32_t GetSAQBitsPerDimension(const std::string& index_type) {
 }
 
 inline bool IsSAQIndexType(const std::string& index_type) {
-    return index_type == "pdx_saq3" || index_type == "pdx_saq4";
+    return index_type == "pdx_saq3" || index_type == "pdx_saq4" || index_type == "pdx_saq4_leaf";
+}
+
+// The SAQ settings of an SAQ index type
+inline void ApplySAQIndexType(const std::string& index_type, PDX::PDXIndexConfig& config) {
+    config.saq_bits_per_dimension = GetSAQBitsPerDimension(index_type);
+    config.saq_codes_around_leaf_centroids = index_type == "pdx_saq4_leaf";
 }
 
 // The centre of an SAQ index's PCA_LVQ8 centroids (its model's rotated_mean); null for other
@@ -233,8 +239,8 @@ inline std::unique_ptr<PDX::IPDXIndex> BuildIndex(
         auto p = std::make_unique<PDX::PDXTreeIndexU8>(config);
         p->BuildIndex(data, n);
         index = std::move(p);
-    } else if (index_type == "pdx_saq3" || index_type == "pdx_saq4") {
-        config.saq_bits_per_dimension = GetSAQBitsPerDimension(index_type);
+    } else if (IsSAQIndexType(index_type)) {
+        ApplySAQIndexType(index_type, config);
         auto p = std::make_unique<PDX::PDXIndexSAQ>(config);
         p->BuildIndex(data, n);
         index = std::move(p);
@@ -265,9 +271,9 @@ inline std::unique_ptr<PDX::IPDXIndex> BuildIndexWithConfig(
         auto p = std::make_unique<PDX::PDXTreeIndexU8>(config);
         p->BuildIndex(data, n);
         index = std::move(p);
-    } else if (index_type == "pdx_saq3" || index_type == "pdx_saq4") {
+    } else if (IsSAQIndexType(index_type)) {
         PDX::PDXIndexConfig saq_config = config;
-        saq_config.saq_bits_per_dimension = GetSAQBitsPerDimension(index_type);
+        ApplySAQIndexType(index_type, saq_config);
         auto p = std::make_unique<PDX::PDXIndexSAQ>(saq_config);
         p->BuildIndex(data, n);
         index = std::move(p);
@@ -295,6 +301,9 @@ struct QuantizedCentroidsTestCase {
     bool saq_indexes_only;
 
     bool RunsOnIndexType(const std::string& index_type) const {
+        if (index_type == "pdx_saq4_leaf") {
+            return centroid_quantization == PDX::CentroidQuantization::PCA_LVQ8;
+        }
         return !saq_indexes_only || IsSAQIndexType(index_type);
     }
 };

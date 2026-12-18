@@ -272,8 +272,8 @@ TEST_P(CentroidQuantizationTest, SharedRankingQueryRanksAsTheIndexOwn) {
         index->GetDistancesToCentroids(query, true, shared_distances.data(), &ranking_query);
         EXPECT_EQ(shared_distances, own_distances);
         EXPECT_EQ(
-            index->GetClustersAccessOrder(query, true, &ranking_query),
-            index->GetClustersAccessOrder(query, true)
+            index->GetClustersAccessOrder(query, true, &ranking_query).cluster_ids,
+            index->GetClustersAccessOrder(query, true).cluster_ids
         );
         PDX::TopKHeap own_heap;
         PDX::TopKHeap shared_heap;

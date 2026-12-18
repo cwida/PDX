@@ -63,6 +63,8 @@ class IVF : public skmeans::AllocatorHolder {
     SAQModel saq_model;
     std::unique_ptr<float[]> saq_chunk_epsilons;
     uint64_t num_embeddings_at_calibration = 0;
+    // If true, rows never move between clusters
+    bool saq_codes_around_leaf_centroids = false;
     std::unique_ptr<ClusterSketchRotation> sketch_rotation;
     std::unique_ptr<float[]> rotated_sketch_mean;
 
@@ -236,6 +238,7 @@ class IVF : public skmeans::AllocatorHolder {
             saq_chunk_epsilons.reset(new float[saq_model.num_chunks]);
             reader.Read(saq_chunk_epsilons.get(), saq_model.num_chunks * sizeof(float));
             num_embeddings_at_calibration = ReadValue<uint64_t>(reader);
+            saq_codes_around_leaf_centroids = ReadValue<uint8_t>(reader) != 0;
         }
         LoadClusters(reader);
 
@@ -268,6 +271,7 @@ class IVF : public skmeans::AllocatorHolder {
                 static_cast<std::streamsize>(saq_model.num_chunks * sizeof(float))
             );
             WriteValue(out, num_embeddings_at_calibration);
+            WriteValue(out, static_cast<uint8_t>(saq_codes_around_leaf_centroids));
         }
 
         for (size_t i = 0; i < num_clusters; ++i) {
@@ -325,6 +329,7 @@ class IVF : public skmeans::AllocatorHolder {
                 static_cast<std::streamsize>(saq_model.num_chunks * sizeof(float))
             );
             WriteValue(out, num_embeddings_at_calibration);
+            WriteValue(out, static_cast<uint8_t>(saq_codes_around_leaf_centroids));
         }
         WriteValue(out, static_cast<uint8_t>(HasSketches()));
         if (HasSketches()) {
@@ -404,6 +409,7 @@ class IVF : public skmeans::AllocatorHolder {
             saq_chunk_epsilons.reset(new float[saq_model.num_chunks]);
             reader.Read(saq_chunk_epsilons.get(), saq_model.num_chunks * sizeof(float));
             num_embeddings_at_calibration = ReadValue<uint64_t>(reader);
+            saq_codes_around_leaf_centroids = ReadValue<uint8_t>(reader) != 0;
         }
         const bool has_sketches = ReadValue<uint8_t>(reader) != 0;
         if (has_sketches) {

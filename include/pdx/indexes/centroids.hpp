@@ -11,6 +11,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace PDX {
 
@@ -68,6 +69,12 @@ class CentroidRankingQuery {
     CentroidQuantization quantization;
     std::optional<LVQInt8Query> lvq_int8_query;
     std::optional<PCALVQInt8Query> pca_lvq_int8_query;
+};
+
+// A query's clusters, nearest centroid first, and its distances to their centroids
+struct ClustersAccessOrder {
+    std::vector<uint32_t> cluster_ids;
+    std::vector<float> distances_to_centroids;
 };
 
 class Centroids : public skmeans::AllocatorHolder {

@@ -54,23 +54,32 @@ const std::map<std::tuple<std::string, size_t, size_t>, float> RECALL_GROUND_TRU
     {{"pdx_tree_u8", 384, 64}, 0.7196f},
     {{"pdx_tree_u8", 384, 142}, 0.9778f},
     // pdx_saq3, d=384, clusters=142
-    {{"pdx_saq3", 384, 1}, 0.3940f},
-    {{"pdx_saq3", 384, 2}, 0.4354f},
-    {{"pdx_saq3", 384, 4}, 0.4782f},
-    {{"pdx_saq3", 384, 8}, 0.5292f},
-    {{"pdx_saq3", 384, 16}, 0.5928f},
-    {{"pdx_saq3", 384, 32}, 0.6710f},
-    {{"pdx_saq3", 384, 64}, 0.7576f},
-    {{"pdx_saq3", 384, 142}, 0.8078f},
+    {{"pdx_saq3", 384, 1}, 0.3980f},
+    {{"pdx_saq3", 384, 2}, 0.4408f},
+    {{"pdx_saq3", 384, 4}, 0.4852f},
+    {{"pdx_saq3", 384, 8}, 0.5396f},
+    {{"pdx_saq3", 384, 16}, 0.6088f},
+    {{"pdx_saq3", 384, 32}, 0.6906f},
+    {{"pdx_saq3", 384, 64}, 0.7836f},
+    {{"pdx_saq3", 384, 142}, 0.8350f},
     // pdx_saq4, d=384, clusters=142
-    {{"pdx_saq4", 384, 1}, 0.4022f},
-    {{"pdx_saq4", 384, 2}, 0.4454f},
-    {{"pdx_saq4", 384, 4}, 0.4910f},
-    {{"pdx_saq4", 384, 8}, 0.5452f},
-    {{"pdx_saq4", 384, 16}, 0.6118f},
-    {{"pdx_saq4", 384, 32}, 0.7002f},
-    {{"pdx_saq4", 384, 64}, 0.8018f},
-    {{"pdx_saq4", 384, 142}, 0.8604f},
+    {{"pdx_saq4", 384, 1}, 0.4038f},
+    {{"pdx_saq4", 384, 2}, 0.4482f},
+    {{"pdx_saq4", 384, 4}, 0.4964f},
+    {{"pdx_saq4", 384, 8}, 0.5544f},
+    {{"pdx_saq4", 384, 16}, 0.6308f},
+    {{"pdx_saq4", 384, 32}, 0.7254f},
+    {{"pdx_saq4", 384, 64}, 0.8378f},
+    {{"pdx_saq4", 384, 142}, 0.9102f},
+    // pdx_saq4_leaf, d=384, clusters=142
+    {{"pdx_saq4_leaf", 384, 1}, 0.4030f},
+    {{"pdx_saq4_leaf", 384, 2}, 0.4470f},
+    {{"pdx_saq4_leaf", 384, 4}, 0.4938f},
+    {{"pdx_saq4_leaf", 384, 8}, 0.5504f},
+    {{"pdx_saq4_leaf", 384, 16}, 0.6222f},
+    {{"pdx_saq4_leaf", 384, 32}, 0.7138f},
+    {{"pdx_saq4_leaf", 384, 64}, 0.8114f},
+    {{"pdx_saq4_leaf", 384, 142}, 0.8560f},
 };
 // clang-format on
 
@@ -91,6 +100,7 @@ static constexpr float QUANTIZATION_RECALL_TOLERANCE = 0.05f;
 const std::map<std::string, float> RECALL_TOLERANCE_BY_TYPE = {
     {"pdx_saq3", 0.04f},
     {"pdx_saq4", 0.04f},
+    {"pdx_saq4_leaf", 0.04f},
 };
 
 float RecallTolerance(const std::string& index_type) {
@@ -266,7 +276,15 @@ TEST(QuantizationTest, U8RecallWithinBound) {
 INSTANTIATE_TEST_SUITE_P(
     AllIndexTypes,
     SearchTest,
-    ::testing::Values("pdx_f32", "pdx_u8", "pdx_tree_f32", "pdx_tree_u8", "pdx_saq3", "pdx_saq4"),
+    ::testing::Values(
+        "pdx_f32",
+        "pdx_u8",
+        "pdx_tree_f32",
+        "pdx_tree_u8",
+        "pdx_saq3",
+        "pdx_saq4",
+        "pdx_saq4_leaf"
+    ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
 

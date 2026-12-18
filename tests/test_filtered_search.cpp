@@ -198,7 +198,15 @@ TEST_P(FilteredSearchTest, TinyFilterExhaustiveReturnsAllPassingIds) {
 INSTANTIATE_TEST_SUITE_P(
     AllIndexTypes,
     FilteredSearchTest,
-    ::testing::Values("pdx_f32", "pdx_u8", "pdx_tree_f32", "pdx_tree_u8", "pdx_saq3", "pdx_saq4"),
+    ::testing::Values(
+        "pdx_f32",
+        "pdx_u8",
+        "pdx_tree_f32",
+        "pdx_tree_u8",
+        "pdx_saq3",
+        "pdx_saq4",
+        "pdx_saq4_leaf"
+    ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
 

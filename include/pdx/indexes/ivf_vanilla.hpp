@@ -65,6 +65,7 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
         throw std::logic_error("GetClusterSketchRange: the index does not page its clusters");
     }
     virtual uint64_t GetPagedDataSizeInBytes() const { return 0; }
+    virtual bool HasCodesAroundLeafCentroids() const { return false; }
     virtual uint32_t GetNumDimensions() const = 0;
     virtual uint32_t GetNumClusters() const = 0;
     virtual size_t GetNumEmbeddings() const = 0;
@@ -112,7 +113,7 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
         TopKHeap& top_k_heap,
         const std::vector<size_t>* passing_row_ids,
         bool is_query_transformed = false,
-        const std::vector<uint32_t>* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) const = 0;
@@ -128,7 +129,7 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
         TopKHeap& top_k_heap,
         const PredicateEvaluator& evaluator,
         bool is_query_transformed = false,
-        const std::vector<uint32_t>* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) const = 0;
@@ -146,8 +147,8 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
         float* out,
         const CentroidRankingQuery* ranking_query = nullptr
     ) const = 0;
-    // All clusters, nearest centroid to the query first.
-    virtual std::vector<uint32_t> GetClustersAccessOrder(
+    // All clusters, nearest centroid to the query first, with the query's distances to them.
+    virtual ClustersAccessOrder GetClustersAccessOrder(
         const float* query_embedding,
         bool is_query_transformed = false,
         const CentroidRankingQuery* ranking_query = nullptr
@@ -253,6 +254,17 @@ class PDXIndex : public IPDXIndex {
             if (config.centroid_quantization == CentroidQuantization::PCA_LVQ8) {
                 throw std::invalid_argument("PDXIndex: PCA_LVQ8 centroids are for SAQ indexes");
             }
+            if (config.saq_codes_around_leaf_centroids) {
+                throw std::invalid_argument(
+                    "PDXIndex: codes around leaf centroids are for SAQ indexes"
+                );
+            }
+        } else if (config.saq_codes_around_leaf_centroids &&
+                   config.centroid_quantization != CentroidQuantization::F32 &&
+                   config.centroid_quantization != CentroidQuantization::PCA_LVQ8) {
+            throw std::invalid_argument(
+                "PDXIndex<SAQ>: codes around leaf centroids need F32 or PCA_LVQ8 centroids"
+            );
         }
         BindExecutor(config);
         SetAllocator(config.allocator);
@@ -273,6 +285,17 @@ class PDXIndex : public IPDXIndex {
             if (config.centroid_quantization == CentroidQuantization::PCA_LVQ8) {
                 throw std::invalid_argument("PDXIndex: PCA_LVQ8 centroids are for SAQ indexes");
             }
+            if (config.saq_codes_around_leaf_centroids) {
+                throw std::invalid_argument(
+                    "PDXIndex: codes around leaf centroids are for SAQ indexes"
+                );
+            }
+        } else if (config.saq_codes_around_leaf_centroids &&
+                   config.centroid_quantization != CentroidQuantization::F32 &&
+                   config.centroid_quantization != CentroidQuantization::PCA_LVQ8) {
+            throw std::invalid_argument(
+                "PDXIndex<SAQ>: codes around leaf centroids need F32 or PCA_LVQ8 centroids"
+            );
         }
         BindExecutor(config);
         SetAllocator(config.allocator);
@@ -380,6 +403,14 @@ class PDXIndex : public IPDXIndex {
 
     uint64_t GetPagedDataSizeInBytes() const override { return index.GetPagedDataSizeInBytes(); }
 
+    bool HasCodesAroundLeafCentroids() const override {
+        if constexpr (Q == SAQ) {
+            return index.saq_codes_around_leaf_centroids;
+        } else {
+            return false;
+        }
+    }
+
     std::vector<PDX::KNNCandidate> Search(const float* query_embedding, size_t knn) const override {
         return searcher->Search(query_embedding, knn);
     }
@@ -402,12 +433,10 @@ class PDXIndex : public IPDXIndex {
         TopKHeap& top_k_heap,
         const std::vector<size_t>* passing_row_ids,
         bool is_query_transformed = false,
-        const std::vector<uint32_t>* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) const override {
-        const uint32_t* preset_clusters_access_order =
-            clusters_access_order ? clusters_access_order->data() : nullptr;
         if (!passing_row_ids) {
             return std::make_unique<typename PDXearch<Q>::template IterativeSearch<false>>(
                 searcher->BeginIterativeSearch(
@@ -415,7 +444,7 @@ class PDXIndex : public IPDXIndex {
                     knn,
                     top_k_heap,
                     is_query_transformed,
-                    preset_clusters_access_order,
+                    clusters_access_order,
                     ranking_query,
                     sketch_query_table
                 )
@@ -430,7 +459,7 @@ class PDXIndex : public IPDXIndex {
                 std::move(evaluator),
                 top_k_heap,
                 is_query_transformed,
-                preset_clusters_access_order,
+                clusters_access_order,
                 ranking_query,
                 sketch_query_table
             )
@@ -449,7 +478,7 @@ class PDXIndex : public IPDXIndex {
         TopKHeap& top_k_heap,
         const PredicateEvaluator& evaluator,
         bool is_query_transformed = false,
-        const std::vector<uint32_t>* clusters_access_order = nullptr,
+        const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* sketch_query_table = nullptr
     ) const override {
@@ -460,7 +489,7 @@ class PDXIndex : public IPDXIndex {
                 evaluator,
                 top_k_heap,
                 is_query_transformed,
-                clusters_access_order ? clusters_access_order->data() : nullptr,
+                clusters_access_order,
                 ranking_query,
                 sketch_query_table
             )
@@ -490,7 +519,7 @@ class PDXIndex : public IPDXIndex {
         );
     }
 
-    std::vector<uint32_t> GetClustersAccessOrder(
+    ClustersAccessOrder GetClustersAccessOrder(
         const float* query_embedding,
         bool is_query_transformed = false,
         const CentroidRankingQuery* ranking_query = nullptr
@@ -722,6 +751,9 @@ class PDXIndex : public IPDXIndex {
             index.num_clusters = num_clusters;
         }
         index.centroids.StoreCentroids(kmeans_result.centroids.data(), num_clusters);
+        if constexpr (Q == PDX::SAQ) {
+            index.saq_codes_around_leaf_centroids = config.saq_codes_around_leaf_centroids;
+        }
 
         ivf_utils.PopulateIVFClusters<Q>(
             index,
@@ -1238,14 +1270,15 @@ class PDXIndex : public IPDXIndex {
                     cluster_t::CapacityFor(cluster.num_embeddings, config.max_cluster_size)
                 );
                 index.ComputeClusterOffsets();
-            } else if (split_depth >= SPLIT_CASCADE_MAX_DEPTH || cluster.num_embeddings < 2) {
+            } else if (split_depth >= SPLIT_CASCADE_MAX_DEPTH || cluster.num_embeddings < 2 ||
+                       HasCodesAroundLeafCentroids()) {
                 ThawRowIdMapping();
                 cluster.Grow();
                 index.ComputeClusterOffsets();
             } else {
                 SplitCluster(cluster);
             }
-        } else if (allow_merges && index.num_clusters > 1 &&
+        } else if (allow_merges && !HasCodesAroundLeafCentroids() && index.num_clusters > 1 &&
                    cluster.num_embeddings <= cluster.min_capacity) {
             DestroyAndMergeCluster(cluster);
         }
