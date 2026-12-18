@@ -245,6 +245,12 @@ struct Cluster : skmeans::AllocatorHolder {
         }
     }
 
+    // The row keeps its slot and row id; its sketch row is left as it is
+    void ReplaceEmbedding(uint32_t index_in_cluster, const data_t* PDX_RESTRICT embedding) {
+        std::lock_guard<std::mutex> lock(cluster_mutex);
+        InsertEmbedding(index_in_cluster, indices[index_in_cluster], embedding);
+    }
+
     void StoreSketchRow(uint32_t index_in_cluster, const uint8_t* PDX_RESTRICT sketch_row) {
         sketch_quantizer.StoreRowInBatch(
             sketch_row,

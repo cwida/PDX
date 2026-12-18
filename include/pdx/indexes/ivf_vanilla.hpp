@@ -96,6 +96,17 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     virtual void SetMaxClusterSize(uint32_t /*max_cluster_size*/) {}
     // Merges the clusters that logical deletes left underfull, as a Delete would have.
     virtual void CheckClustersHealth() {}
+    // Codes every live row around its cluster's centroid; rows then never move. Takes each live
+    // row once, as BulkAppend takes rows, and checks them before changing anything.
+    virtual void ReencodeAroundLeafCentroids(
+        const size_t* /*row_ids*/,
+        const float* /*embeddings*/,
+        size_t /*num_embeddings*/
+    ) {
+        throw std::logic_error(
+            "ReencodeAroundLeafCentroids: only PDXIndex<SAQ> codes rows around leaf centroids"
+        );
+    }
     virtual std::pair<uint32_t, uint32_t> GetRowIdMapping(size_t row_id) const = 0;
     virtual bool Contains(size_t row_id) const {
         return GetRowIdMapping(row_id).first != DELETED_MARKER;
@@ -922,6 +933,90 @@ class PDXIndex : public IPDXIndex {
         index.ComputeClusterOffsets();
         config.expect_appends = false;
         FreezeRowIdMapping();
+    }
+
+    void ReencodeAroundLeafCentroids(
+        const size_t* row_ids,
+        const float* embeddings,
+        size_t num_embeddings
+    ) override {
+        if constexpr (Q != SAQ) {
+            IPDXIndex::ReencodeAroundLeafCentroids(row_ids, embeddings, num_embeddings);
+        } else {
+            PDX_PROFILE_SCOPE("ReencodeAroundLeafCentroids");
+            if (index.num_clusters == 0) {
+                throw std::logic_error("ReencodeAroundLeafCentroids: the index is not built");
+            }
+            if (searcher->cluster_source) {
+                throw std::logic_error(
+                    "ReencodeAroundLeafCentroids: the index was loaded without its clusters' data"
+                );
+            }
+            const CentroidQuantization centroid_quantization = index.centroids.GetQuantization();
+            if (centroid_quantization != CentroidQuantization::F32 &&
+                centroid_quantization != CentroidQuantization::PCA_LVQ8) {
+                throw std::invalid_argument(
+                    "PDXIndex<SAQ>: codes around leaf centroids need F32 or PCA_LVQ8 centroids"
+                );
+            }
+            if (index.total_num_embeddings == 0) {
+                throw std::logic_error("ReencodeAroundLeafCentroids: the index holds no rows");
+            }
+            if (num_embeddings != index.total_num_embeddings) {
+                throw std::invalid_argument(
+                    "ReencodeAroundLeafCentroids: got " + std::to_string(num_embeddings) +
+                    " rows, the index holds " + std::to_string(index.total_num_embeddings) +
+                    " live rows"
+                );
+            }
+            auto row_clusters = skmeans::AllocateBuffer<uint32_t>(GetAllocator(), num_embeddings);
+            auto row_positions = skmeans::AllocateBuffer<uint32_t>(GetAllocator(), num_embeddings);
+            for (size_t i = 0; i < num_embeddings; i++) {
+                const auto [cluster_id, index_in_cluster] = GetRowIdMapping(row_ids[i]);
+                if (cluster_id == DELETED_MARKER) {
+                    throw std::invalid_argument(
+                        "ReencodeAroundLeafCentroids: row_id " + std::to_string(row_ids[i]) +
+                        " is not in the index"
+                    );
+                }
+                row_clusters[i] = cluster_id;
+                row_positions[i] = index_in_cluster;
+            }
+
+            skmeans::ParallelSection parallel_section(GetExecutor());
+            const IVFUtils ivf_utils(GetExecutor(), &GetAllocator());
+            skmeans::AllocatedBuffer<float> transformed;
+            if (!config.is_data_transformed) {
+                transformed = ivf_utils.NormalizeAndRotate(
+                    embeddings, num_embeddings, index.num_dimensions, index.is_normalized, *pruner
+                );
+            }
+            const float* preprocessed = config.is_data_transformed ? embeddings : transformed.get();
+            std::vector<uint32_t> cluster_starts;
+            auto rows_by_cluster =
+                skmeans::AllocateBuffer<uint32_t>(GetAllocator(), num_embeddings);
+            IVFUtils::GroupRowsByCluster(
+                row_clusters.get(),
+                num_embeddings,
+                index.num_clusters,
+                cluster_starts,
+                rows_by_cluster.get()
+            );
+            std::vector<IVFUtils::ClusterAppendRange> ranges;
+            for (uint32_t c = 0; c < index.num_clusters; c++) {
+                const uint32_t num_cluster_rows = cluster_starts[c + 1] - cluster_starts[c];
+                if (num_cluster_rows > 0) {
+                    ranges.push_back({c, cluster_starts[c], num_cluster_rows});
+                }
+            }
+            ivf_utils.ReencodeRowsAroundLeafCentroids(
+                index, preprocessed, row_positions.get(), rows_by_cluster.get(), ranges
+            );
+            index.saq_codes_around_leaf_centroids = true;
+            CalibrateSAQPruningBoundOnSample(
+                ivf_utils, row_ids, preprocessed, num_embeddings, /*is_data_transformed=*/true
+            );
+        }
     }
 
     // Recalibrates the SAQ pruning bound on rows of this index, taken as BulkAppend takes them

@@ -188,6 +188,12 @@ const IndexType INDEX_TYPES[] = {
          config.saq_bits_per_dimension = 4;
          return std::make_unique<PDX::PDXIndexSAQ>(config);
      }},
+    {"ivf_saq4_leaf",
+     [](PDX::PDXIndexConfig config) -> Index {
+         config.saq_bits_per_dimension = 4;
+         config.saq_codes_around_leaf_centroids = true;
+         return std::make_unique<PDX::PDXIndexSAQ>(config);
+     }},
     {"tree_f32",
      [](PDX::PDXIndexConfig config) -> Index {
          return std::make_unique<PDX::PDXTreeIndexF32>(config);

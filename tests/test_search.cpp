@@ -80,6 +80,15 @@ const std::map<std::tuple<std::string, size_t, size_t>, float> RECALL_GROUND_TRU
     {{"pdx_saq4_leaf", 384, 32}, 0.7138f},
     {{"pdx_saq4_leaf", 384, 64}, 0.8114f},
     {{"pdx_saq4_leaf", 384, 142}, 0.8560f},
+    // pdx_saq4_reencoded, d=384, clusters=142
+    {{"pdx_saq4_reencoded", 384, 1}, 0.4030f},
+    {{"pdx_saq4_reencoded", 384, 2}, 0.4470f},
+    {{"pdx_saq4_reencoded", 384, 4}, 0.4938f},
+    {{"pdx_saq4_reencoded", 384, 8}, 0.5504f},
+    {{"pdx_saq4_reencoded", 384, 16}, 0.6222f},
+    {{"pdx_saq4_reencoded", 384, 32}, 0.7138f},
+    {{"pdx_saq4_reencoded", 384, 64}, 0.8114f},
+    {{"pdx_saq4_reencoded", 384, 142}, 0.8560f},
 };
 // clang-format on
 
@@ -101,6 +110,7 @@ const std::map<std::string, float> RECALL_TOLERANCE_BY_TYPE = {
     {"pdx_saq3", 0.04f},
     {"pdx_saq4", 0.04f},
     {"pdx_saq4_leaf", 0.04f},
+    {"pdx_saq4_reencoded", 0.04f},
 };
 
 float RecallTolerance(const std::string& index_type) {
@@ -283,7 +293,8 @@ INSTANTIATE_TEST_SUITE_P(
         "pdx_tree_u8",
         "pdx_saq3",
         "pdx_saq4",
-        "pdx_saq4_leaf"
+        "pdx_saq4_leaf",
+        "pdx_saq4_reencoded"
     ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );

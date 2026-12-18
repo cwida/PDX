@@ -26,6 +26,7 @@ const std::map<std::string, float> SHARED_HEAP_MIN_RECALL = {
     {"pdx_saq3", 0.40f},
     {"pdx_saq4", 0.70f},
     {"pdx_saq4_leaf", 0.70f},
+    {"pdx_saq4_reencoded", 0.70f},
 };
 static constexpr size_t N_QUERIES = 20;
 
@@ -367,7 +368,12 @@ void RunSharedHeapAcrossPartitions() {
         std::vector<size_t> row_ids(part_size);
         std::iota(row_ids.begin(), row_ids.end(), p * part_size);
         parts.push_back(std::make_unique<IndexT>(config));
-        parts.back()->BuildIndex(row_ids.data(), data.train.data() + p * part_size * D, part_size);
+        const float* part_rows = data.train.data() + p * part_size * D;
+        parts.back()->BuildIndex(row_ids.data(), part_rows, part_size);
+        if (TestUtils::IsReencodedIndexType(::testing::WithParamInterface<std::string>::GetParam()
+            )) {
+            parts.back()->ReencodeAroundLeafCentroids(row_ids.data(), part_rows, part_size);
+        }
     }
 
     // The indexes normalize, so the brute-force ground truth must too
@@ -509,7 +515,8 @@ INSTANTIATE_TEST_SUITE_P(
         "pdx_tree_u8",
         "pdx_saq3",
         "pdx_saq4",
-        "pdx_saq4_leaf"
+        "pdx_saq4_leaf",
+        "pdx_saq4_reencoded"
     ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
@@ -545,7 +552,8 @@ TEST_P(VanillaIterativeSearchTest, SplitProbeBudgetMatchesSingleShotNProbe) {
 INSTANTIATE_TEST_SUITE_P(
     VanillaIndexTypes,
     VanillaIterativeSearchTest,
-    ::testing::Values("pdx_f32", "pdx_u8", "pdx_saq3", "pdx_saq4", "pdx_saq4_leaf"),
+    ::testing::
+        Values("pdx_f32", "pdx_u8", "pdx_saq3", "pdx_saq4", "pdx_saq4_leaf", "pdx_saq4_reencoded"),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
 

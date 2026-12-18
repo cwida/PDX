@@ -36,14 +36,35 @@ inline uint32_t GetSAQBitsPerDimension(const std::string& index_type) {
     return index_type == "pdx_saq3" ? 3 : 4;
 }
 
+// Built with global codes, then re-encoded around its leaf centroids
+inline bool IsReencodedIndexType(const std::string& index_type) {
+    return index_type == "pdx_saq4_reencoded";
+}
+
 inline bool IsSAQIndexType(const std::string& index_type) {
-    return index_type == "pdx_saq3" || index_type == "pdx_saq4" || index_type == "pdx_saq4_leaf";
+    return index_type == "pdx_saq3" || index_type == "pdx_saq4" || index_type == "pdx_saq4_leaf" ||
+           IsReencodedIndexType(index_type);
 }
 
 // The SAQ settings of an SAQ index type
 inline void ApplySAQIndexType(const std::string& index_type, PDX::PDXIndexConfig& config) {
     config.saq_bits_per_dimension = GetSAQBitsPerDimension(index_type);
     config.saq_codes_around_leaf_centroids = index_type == "pdx_saq4_leaf";
+}
+
+// Builds the index on n rows, with row ids 0 to n - 1, as index_type says
+inline void BuildIndexOfType(
+    PDX::IPDXIndex& index,
+    const std::string& index_type,
+    const float* data,
+    size_t n
+) {
+    index.BuildIndex(data, n);
+    if (IsReencodedIndexType(index_type)) {
+        std::vector<size_t> row_ids(n);
+        std::iota(row_ids.begin(), row_ids.end(), 0);
+        index.ReencodeAroundLeafCentroids(row_ids.data(), data, n);
+    }
 }
 
 // The centre of an SAQ index's PCA_LVQ8 centroids (its model's rotated_mean); null for other
@@ -242,7 +263,7 @@ inline std::unique_ptr<PDX::IPDXIndex> BuildIndex(
     } else if (IsSAQIndexType(index_type)) {
         ApplySAQIndexType(index_type, config);
         auto p = std::make_unique<PDX::PDXIndexSAQ>(config);
-        p->BuildIndex(data, n);
+        BuildIndexOfType(*p, index_type, data, n);
         index = std::move(p);
     }
     return index;
@@ -275,7 +296,7 @@ inline std::unique_ptr<PDX::IPDXIndex> BuildIndexWithConfig(
         PDX::PDXIndexConfig saq_config = config;
         ApplySAQIndexType(index_type, saq_config);
         auto p = std::make_unique<PDX::PDXIndexSAQ>(saq_config);
-        p->BuildIndex(data, n);
+        BuildIndexOfType(*p, index_type, data, n);
         index = std::move(p);
     }
     return index;
@@ -301,7 +322,7 @@ struct QuantizedCentroidsTestCase {
     bool saq_indexes_only;
 
     bool RunsOnIndexType(const std::string& index_type) const {
-        if (index_type == "pdx_saq4_leaf") {
+        if (index_type == "pdx_saq4_leaf" || IsReencodedIndexType(index_type)) {
             return centroid_quantization == PDX::CentroidQuantization::PCA_LVQ8;
         }
         return !saq_indexes_only || IsSAQIndexType(index_type);
