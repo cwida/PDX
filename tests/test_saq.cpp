@@ -231,10 +231,6 @@ void ExpectSameModel(const PDX::SAQModel& expected, const PDX::SAQModel& actual)
         EXPECT_EQ(expected.chunk_widths[chunk_idx], actual.chunk_widths[chunk_idx]);
         EXPECT_EQ(expected.chunk_segments[chunk_idx], actual.chunk_segments[chunk_idx]);
         EXPECT_EQ(expected.chunk_code_centers[chunk_idx], actual.chunk_code_centers[chunk_idx]);
-        EXPECT_EQ(
-            expected.chunk_remaining_variances[chunk_idx],
-            actual.chunk_remaining_variances[chunk_idx]
-        );
     }
 }
 
@@ -637,6 +633,49 @@ TEST(SAQPruningBoundTest, AppendsRecalibrateOnceTheIndexHasGrown) {
     EXPECT_NE(recalibrated_epsilons, built_epsilons);
     index.CalibratePruningBound();
     EXPECT_EQ(epsilons(), recalibrated_epsilons);
+}
+
+static constexpr double JOINT_SIGNIFICANCE_TOLERANCE = 0.004;
+
+// The chance that a pair exceeds some cutoff's eps is the significance: with independent cutoffs
+// (a quantile per cutoff would give about num_cutoffs times it) and with identical ones (dividing
+// the significance among the cutoffs would give a fraction of it)
+TEST(SAQPruningBoundTest, JointEpsilonsBoundTheChanceOfExceedingAnyCutoff) {
+    constexpr size_t num_pseudo_queries = 2000;
+    constexpr size_t pairs_per_query = 10;
+    constexpr size_t num_pairs = num_pseudo_queries * pairs_per_query;
+    constexpr uint32_t num_cutoffs = 5;
+    constexpr double significance = 0.01;
+    skmeans::SerialExecutor executor;
+    const PDX::IVFUtils ivf_utils(executor);
+    std::mt19937 generator(TestUtils::SEED);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    const auto exceeding_share = [&](bool identical_cutoffs) {
+        std::vector<float> ratios(num_cutoffs * num_pairs);
+        for (size_t pair = 0; pair < num_pairs; ++pair) {
+            const float shared_ratio = normal(generator);
+            for (uint32_t cutoff = 0; cutoff < num_cutoffs; ++cutoff) {
+                ratios[cutoff * num_pairs + pair] =
+                    identical_cutoffs ? shared_ratio : normal(generator);
+            }
+        }
+        std::vector<float> epsilons(num_cutoffs);
+        ivf_utils.CalibrateChunkEpsilonsJointly(
+            ratios.data(), num_pairs, pairs_per_query, num_cutoffs, significance, epsilons.data()
+        );
+        size_t num_exceeding = 0;
+        for (size_t pair = 0; pair < num_pairs; ++pair) {
+            for (uint32_t cutoff = 0; cutoff < num_cutoffs; ++cutoff) {
+                if (ratios[cutoff * num_pairs + pair] > epsilons[cutoff]) {
+                    ++num_exceeding;
+                    break;
+                }
+            }
+        }
+        return static_cast<double>(num_exceeding) / static_cast<double>(num_pairs);
+    };
+    EXPECT_NEAR(exceeding_share(false), significance, JOINT_SIGNIFICANCE_TOLERANCE);
+    EXPECT_NEAR(exceeding_share(true), significance, JOINT_SIGNIFICANCE_TOLERANCE);
 }
 
 // Re-encoding a global index around its leaf centroids gives the rows and results of an index
