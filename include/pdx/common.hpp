@@ -119,9 +119,10 @@ static constexpr uint32_t SAQ_MIN_BITS_PER_DIMENSION = 3;
 static constexpr uint32_t SAQ_MAX_BITS_PER_DIMENSION = 4;
 static constexpr uint32_t SAQ_CHUNK_SIZE = H_DIM_SIZE;
 static constexpr uint32_t SAQ_MIN_DIMENSIONS = SAQ_CHUNK_SIZE;
-// Below SAQ_DP_PLAN_MIN_DIMENSIONS the plan is one segment at the declared bits, its fp16 factors
-// on top of the budget (the DP's segments lose recall there). From SAQ_PDX_U8_HEAD_MIN_DIMENSIONS
-// the head chunk is its own 8-bit segment in the PDX U8 layout (recall-neutral only from there)
+// The declared bits per dimension budget the codes; a row's factors are on top. Below
+// SAQ_DP_PLAN_MIN_DIMENSIONS the plan is one segment at the declared bits (the DP's segments lose
+// recall there). From SAQ_PDX_U8_HEAD_MIN_DIMENSIONS the head chunk is its own 8-bit segment in
+// the PDX U8 layout (recall-neutral only from there)
 static constexpr uint32_t SAQ_DP_PLAN_MIN_DIMENSIONS = 256;
 static constexpr uint32_t SAQ_PDX_U8_HEAD_MIN_DIMENSIONS = 640;
 static constexpr uint32_t SAQ_MAX_CODE_WIDTH = 8;
@@ -256,7 +257,7 @@ enum class ClusterSketchCheck : uint8_t { NEVER = 0, WHEN_CLUSTER_NOT_CACHED = 1
     return static_cast<CentroidQuantization>(type_byte >> 4);
 }
 
-static constexpr uint8_t PDX_SERIALIZATION_VERSION = 8;
+static constexpr uint8_t PDX_SERIALIZATION_VERSION = 9;
 
 template <Quantization Q>
 struct DistanceType {

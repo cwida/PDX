@@ -655,6 +655,7 @@ class PDXearch {
         uint32_t k,
         const uint32_t* vector_indices,
         const SAQQuery& saq_query,
+        float query_squared_distance,
         uint32_t* pruning_positions,
         distance_t* pruning_distances,
         TopKHeap& top_k_heap,
@@ -665,7 +666,13 @@ class PDXearch {
             return;
         }
         ComputeSAQEstimates(
-            data, n_vectors, buffer_stride, pdx_data.saq_model, saq_query, pruning_distances
+            data,
+            n_vectors,
+            buffer_stride,
+            pdx_data.saq_model,
+            saq_query,
+            query_squared_distance,
+            pruning_distances
         );
         MaskDistancesWithTombstones(tombstones, pruning_distances);
         size_t n_candidates = 0;
@@ -693,6 +700,7 @@ class PDXearch {
         uint32_t k,
         const uint32_t* vector_indices,
         const SAQQuery& saq_query,
+        float query_squared_distance,
         const float* chunk_margins,
         uint32_t* pruning_positions,
         distance_t* pruning_distances,
@@ -711,31 +719,31 @@ class PDXearch {
             return chunk_idx + 1 == model.num_chunks ? kth_distance
                                                      : kth_distance + chunk_margins[chunk_idx];
         };
-        const auto* rescales = reinterpret_cast<const uint16_t*>(
-            data + buffer_stride * model.chunk_record_offsets[model.num_chunks]
-        );
+        const auto* additive_factors =
+            reinterpret_cast<const float*>(data + buffer_stride * model.GetAdditiveFactorOffset());
+        const auto* rescales =
+            reinterpret_cast<const uint16_t*>(data + buffer_stride * model.GetRescalesOffset());
         const int8_t* query_codes = saq_query.GetCodesPtr();
         const float* dot_scales = saq_query.GetChunkDotScalesPtr();
         const float* dot_offsets = saq_query.GetChunkDotOffsetsPtr();
         size_t n_survivors = 0;
         if (!model.HasPDXU8Head()) {
-            const uint16_t* residual_norms = rescales + model.num_segments * buffer_stride;
             if (selection_vector != nullptr) {
                 InitPositionsArrayFromSelectionVector(
                     n_vectors, n_survivors, pruning_positions, selection_vector
                 );
                 StartSAQEstimatesPruning(
-                    residual_norms,
+                    additive_factors,
                     pruning_positions,
                     n_survivors,
-                    saq_query.GetResidualSquaredNorm(),
+                    query_squared_distance,
                     pruning_distances
                 );
             } else {
                 std::iota(pruning_positions, pruning_positions + n_vectors, 0u);
                 n_survivors = n_vectors;
                 StartSAQEstimates(
-                    residual_norms, n_vectors, saq_query.GetResidualSquaredNorm(), pruning_distances
+                    additive_factors, n_vectors, query_squared_distance, pruning_distances
                 );
             }
             n_survivors = distance_computer_t::GetScanTail(model.chunk_widths[0])(
@@ -762,9 +770,9 @@ class PDXearch {
                 query_codes,
                 dot_scales[0],
                 dot_offsets[0],
-                saq_query.GetResidualSquaredNorm(),
+                query_squared_distance,
                 rescales,
-                rescales + model.num_segments * buffer_stride,
+                additive_factors,
                 chunk_threshold(0),
                 pruning_positions,
                 pruning_distances,
@@ -779,9 +787,9 @@ class PDXearch {
                 query_codes,
                 dot_scales[0],
                 dot_offsets[0],
-                saq_query.GetResidualSquaredNorm(),
+                query_squared_distance,
                 rescales,
-                rescales + model.num_segments * buffer_stride,
+                additive_factors,
                 selection_vector,
                 chunk_threshold(0),
                 pruning_positions,
@@ -1041,6 +1049,7 @@ class PDXearch {
                     FILTERED && static_cast<float>(passing_tuples) <
                                     SAQ_PRUNING_START_MAX_PASSING_FRACTION *
                                         static_cast<float>(cluster.used_capacity);
+                const float query_squared_distance = saq_query->GetResidualSquaredNorm();
                 // NOLINTNEXTLINE(bugprone-branch-clone)
                 if (top_k_heap->kth_distance.load(std::memory_order_relaxed) ==
                         TopKHeap::NOT_FULL_KTH_DISTANCE &&
@@ -1052,6 +1061,7 @@ class PDXearch {
                         k,
                         indices,
                         *saq_query,
+                        query_squared_distance,
                         pruning_positions.get(),
                         pruning_distances.get(),
                         *top_k_heap,
@@ -1066,6 +1076,7 @@ class PDXearch {
                         k,
                         indices,
                         *saq_query,
+                        query_squared_distance,
                         saq_chunk_margins.get(),
                         pruning_positions.get(),
                         pruning_distances.get(),

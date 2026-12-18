@@ -72,8 +72,8 @@ class SAQQuantizerTest : public ::testing::Test {
 };
 
 // Below SAQ_DP_PLAN_MIN_DIMENSIONS the plan is one segment at the declared bits. From there the
-// segments tile the dimensions in 64-dimension cuts, the stored codes plus fp16 factors fit the
-// budget, and from SAQ_PDX_U8_HEAD_MIN_DIMENSIONS the head chunk is its own 8-bit segment.
+// segments tile the dimensions in 64-dimension cuts, the stored codes fit the budget, and from
+// SAQ_PDX_U8_HEAD_MIN_DIMENSIONS the head chunk is its own 8-bit segment.
 TEST_F(SAQQuantizerTest, PlanFitsTheBudget) {
     for (const uint32_t d : {T2_HEAD_D, D, U8_HEAD_D}) {
         for (const uint32_t bits_per_dimension : {3u, 4u}) {
@@ -101,7 +101,7 @@ TEST_F(SAQQuantizerTest, PlanFitsTheBudget) {
                 next_start = segment.end;
             }
             EXPECT_EQ(next_start, d);
-            EXPECT_LE(8 * model.GetEncodedEmbeddingSize(), bits_per_dimension * d);
+            EXPECT_LE(8 * model.chunk_record_offsets[model.num_chunks], bits_per_dimension * d);
         }
     }
 }
@@ -278,7 +278,7 @@ TEST_F(SAQQuantizerTest, QueryDotsMatchDecodedInnerProducts) {
             decoded_norm += decoded_residual * decoded_residual;
         }
         double actual = 0.0;
-        const uint8_t* factors = encoded.data() + model.chunk_record_offsets[model.num_chunks];
+        const uint8_t* rescales = encoded.data() + model.GetRescalesOffset();
         for (uint32_t chunk_idx = 0; chunk_idx < model.num_chunks; ++chunk_idx) {
             uint8_t levels[PDX::SAQ_CHUNK_SIZE];
             PDX::DistanceComputer<PDX::DistanceMetric::L2SQ, PDX::SAQ>::UnpackRecord(
@@ -293,12 +293,51 @@ TEST_F(SAQQuantizerTest, QueryDotsMatchDecodedInnerProducts) {
                 dot += saq_query.GetCodesPtr()[j] * levels[j - chunk_idx * PDX::SAQ_CHUNK_SIZE];
             }
             const float rescale =
-                PDX::ReadHalf(factors + model.chunk_segments[chunk_idx] * sizeof(uint16_t));
+                PDX::ReadHalf(rescales + model.chunk_segments[chunk_idx] * sizeof(uint16_t));
             actual += rescale * (saq_query.GetChunkDotScalesPtr()[chunk_idx] * dot -
                                  saq_query.GetChunkDotOffsetsPtr()[chunk_idx]);
         }
         EXPECT_NEAR(actual, expected, 0.02 * 2.0 * std::sqrt(query_norm * decoded_norm))
             << "row " << row_idx;
+    }
+}
+
+// The additive factor is |r|^2 + 2 <reference - mean, v>, with r and v the residual and its decode
+// around the reference: the mean, or a leaf centroid (here the next row).
+TEST_F(SAQQuantizerTest, AdditiveFactorFoldsTheLeafCentroid) {
+    const PDX::SAQFit fit = Fit(3);
+    const PDX::SAQModel& model = fit.model;
+    const size_t num_rows = 100;
+    const std::vector<float> rows = Rotate(fit, data.train.data(), num_rows);
+    const PDX::SAQQuantizer quantizer(D);
+    PDX::SAQEncodingScratch scratch(D);
+    std::vector<uint8_t> encoded(model.GetEncodedEmbeddingSize());
+    std::vector<float> decoded(D);
+    for (size_t row_idx = 0; row_idx + 1 < num_rows; ++row_idx) {
+        const float* row = rows.data() + row_idx * D;
+        const float* next_row = row + D;
+        for (const float* leaf_centroid : {static_cast<const float*>(nullptr), next_row}) {
+            quantizer.EncodeEmbedding(row, model, encoded.data(), scratch, leaf_centroid);
+            quantizer.DecodeEmbedding(encoded.data(), model, decoded.data(), leaf_centroid);
+            const float* reference =
+                leaf_centroid != nullptr ? leaf_centroid : model.rotated_mean.get();
+            double expected = 0.0, magnitude = 0.0;
+            for (uint32_t j = 0; j < D; ++j) {
+                const double residual = row[j] - reference[j];
+                const double fold =
+                    2.0 * (reference[j] - model.rotated_mean[j]) * (decoded[j] - reference[j]);
+                expected += residual * residual + fold;
+                magnitude += residual * residual + std::abs(fold);
+            }
+            float additive_factor;
+            std::memcpy(
+                &additive_factor,
+                encoded.data() + model.GetAdditiveFactorOffset(),
+                sizeof(additive_factor)
+            );
+            EXPECT_NEAR(additive_factor, expected, 1e-4 * magnitude)
+                << "row " << row_idx << (leaf_centroid != nullptr ? ", leaf" : ", mean");
+        }
     }
 }
 
@@ -369,16 +408,18 @@ TEST_F(SAQQuantizerTest, ClusterKeepsEncodedEmbeddings) {
                     )
                 );
             }
-            for (uint32_t factor_idx = 0; factor_idx <= model.num_segments; ++factor_idx) {
-                const size_t offset =
-                    model.chunk_record_offsets[model.num_chunks] + factor_idx * sizeof(uint16_t);
+            const auto expect_factor_section = [&](size_t offset, size_t size) {
                 EXPECT_EQ(
                     0,
                     std::memcmp(
-                        cluster.data.get() + stride * offset + position * sizeof(uint16_t),
-                        row + offset,
-                        sizeof(uint16_t)
+                        cluster.data.get() + stride * offset + position * size, row + offset, size
                     )
+                );
+            };
+            expect_factor_section(model.GetAdditiveFactorOffset(), sizeof(float));
+            for (uint32_t segment_idx = 0; segment_idx < model.num_segments; ++segment_idx) {
+                expect_factor_section(
+                    model.GetRescalesOffset() + segment_idx * sizeof(uint16_t), sizeof(uint16_t)
                 );
             }
         }

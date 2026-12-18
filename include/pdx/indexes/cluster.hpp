@@ -59,12 +59,24 @@ struct ClusterFormat<SAQ> {
 
     uint32_t GetValuesPerEmbedding() const {
         return static_cast<uint32_t>(
-            chunk_record_offsets[num_chunks] + sizeof(uint16_t) * (num_segments + 1)
+            chunk_record_offsets[num_chunks] + sizeof(float) + sizeof(uint16_t) * num_segments
         );
     }
 
     // The first chunk stored as records: the head chunk is one too unless in the PDX U8 layout
     uint32_t GetFirstRecordChunk() const { return has_pdx_u8_head ? 1 : 0; }
+
+    // Calls section(offset, size) for each factor after the records, as SAQModel lays them out:
+    // the fp32 additive factor, then each segment's fp16 rescale
+    template <typename SectionFunction>
+    void ForEachFactorSection(SectionFunction&& section) const {
+        const size_t additive_factor_offset = chunk_record_offsets[num_chunks];
+        section(additive_factor_offset, sizeof(float));
+        const size_t rescales_offset = additive_factor_offset + sizeof(float);
+        for (uint32_t segment_idx = 0; segment_idx < num_segments; ++segment_idx) {
+            section(rescales_offset + segment_idx * sizeof(uint16_t), sizeof(uint16_t));
+        }
+    }
 
     uint32_t num_chunks;
     uint32_t num_segments;
@@ -344,10 +356,7 @@ struct Cluster : skmeans::AllocatorHolder {
                         format.chunk_record_offsets[chunk_idx]
                 );
             }
-            const size_t factors_offset = format.chunk_record_offsets[format.num_chunks];
-            for (uint32_t factor_idx = 0; factor_idx <= format.num_segments; ++factor_idx) {
-                save_section(factors_offset + factor_idx * sizeof(uint16_t), sizeof(uint16_t));
-            }
+            format.ForEachFactorSection(save_section);
             return;
         }
         const auto split = GetPDXDimensionSplit(num_dimensions);
@@ -427,10 +436,7 @@ struct Cluster : skmeans::AllocatorHolder {
                         format.chunk_record_offsets[chunk_idx]
                 );
             }
-            const size_t factors_offset = format.chunk_record_offsets[format.num_chunks];
-            for (uint32_t factor_idx = 0; factor_idx <= format.num_segments; ++factor_idx) {
-                load_section(factors_offset + factor_idx * sizeof(uint16_t), sizeof(uint16_t));
-            }
+            format.ForEachFactorSection(load_section);
             return;
         }
         const auto split = GetPDXDimensionSplit(num_dimensions);
@@ -502,10 +508,7 @@ struct Cluster : skmeans::AllocatorHolder {
                         format.chunk_record_offsets[chunk_idx]
                 );
             }
-            const size_t factors_offset = format.chunk_record_offsets[format.num_chunks];
-            for (uint32_t factor_idx = 0; factor_idx <= format.num_segments; ++factor_idx) {
-                store_section(factors_offset + factor_idx * sizeof(uint16_t), sizeof(uint16_t));
-            }
+            format.ForEachFactorSection(store_section);
             return;
         }
         const auto split = GetPDXDimensionSplit(num_dimensions);
@@ -665,10 +668,7 @@ struct Cluster : skmeans::AllocatorHolder {
                         format.chunk_record_offsets[chunk_idx]
                 );
             }
-            const size_t factors_offset = format.chunk_record_offsets[format.num_chunks];
-            for (uint32_t factor_idx = 0; factor_idx <= format.num_segments; ++factor_idx) {
-                read_section(factors_offset + factor_idx * sizeof(uint16_t), sizeof(uint16_t));
-            }
+            format.ForEachFactorSection(read_section);
             return;
         }
         const uint32_t num_dimensions = format.GetValuesPerEmbedding();
@@ -775,14 +775,9 @@ struct Cluster : skmeans::AllocatorHolder {
                     )
                 );
             }
-            const auto factors_offset =
-                static_cast<uint32_t>(format.chunk_record_offsets[format.num_chunks]);
-            for (uint32_t factor_idx = 0; factor_idx <= format.num_segments; ++factor_idx) {
-                restride_block(
-                    factors_offset + factor_idx * static_cast<uint32_t>(sizeof(uint16_t)),
-                    static_cast<uint32_t>(sizeof(uint16_t))
-                );
-            }
+            format.ForEachFactorSection([&](size_t row_offset, size_t size) {
+                restride_block(static_cast<uint32_t>(row_offset), static_cast<uint32_t>(size));
+            });
         } else {
             const uint32_t vertical_d = GetPDXDimensionSplit(num_dimensions).vertical_dimensions;
             uint32_t d = 0;
@@ -850,10 +845,7 @@ struct Cluster : skmeans::AllocatorHolder {
                         format.chunk_record_offsets[chunk_idx]
                 );
             }
-            const size_t factors_offset = format.chunk_record_offsets[format.num_chunks];
-            for (uint32_t factor_idx = 0; factor_idx <= format.num_segments; ++factor_idx) {
-                insert_section(factors_offset + factor_idx * sizeof(uint16_t), sizeof(uint16_t));
-            }
+            format.ForEachFactorSection(insert_section);
             indices[idx_in_cluster] = row_id;
             return;
         }
@@ -932,10 +924,7 @@ struct Cluster : skmeans::AllocatorHolder {
                         format.chunk_record_offsets[chunk_idx]
                 );
             }
-            const size_t factors_offset = format.chunk_record_offsets[format.num_chunks];
-            for (uint32_t factor_idx = 0; factor_idx <= format.num_segments; ++factor_idx) {
-                copy_section(factors_offset + factor_idx * sizeof(uint16_t), sizeof(uint16_t));
-            }
+            format.ForEachFactorSection(copy_section);
             return;
         }
         const auto split = GetPDXDimensionSplit(num_dimensions);

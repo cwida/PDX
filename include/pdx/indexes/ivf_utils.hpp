@@ -1029,6 +1029,7 @@ class IVFUtils : public skmeans::AllocatorHolder {
                         cluster.max_capacity,
                         model,
                         query,
+                        query.GetResidualSquaredNorm(),
                         estimates.get()
                     );
                     for (uint32_t position = 0; position < cluster.used_capacity; ++position) {
