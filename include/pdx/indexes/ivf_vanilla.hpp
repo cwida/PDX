@@ -971,6 +971,11 @@ class PDXIndex : public IPDXIndex {
             }
             auto row_clusters = skmeans::AllocateBuffer<uint32_t>(GetAllocator(), num_embeddings);
             auto row_positions = skmeans::AllocateBuffer<uint32_t>(GetAllocator(), num_embeddings);
+            // One bit per slot of the index: a row given twice would leave another live row
+            // with its global code
+            const size_t num_slot_words = (index.total_capacity + 63) / 64;
+            auto given_slots = skmeans::AllocateBuffer<uint64_t>(GetAllocator(), num_slot_words);
+            std::fill_n(given_slots.get(), num_slot_words, uint64_t{0});
             for (size_t i = 0; i < num_embeddings; i++) {
                 const auto [cluster_id, index_in_cluster] = GetRowIdMapping(row_ids[i]);
                 if (cluster_id == DELETED_MARKER) {
@@ -979,6 +984,15 @@ class PDXIndex : public IPDXIndex {
                         " is not in the index"
                     );
                 }
+                const size_t slot = index.cluster_offsets[cluster_id] + index_in_cluster;
+                const uint64_t slot_bit = uint64_t{1} << (slot % 64);
+                if ((given_slots[slot / 64] & slot_bit) != 0) {
+                    throw std::invalid_argument(
+                        "ReencodeAroundLeafCentroids: row_id " + std::to_string(row_ids[i]) +
+                        " appears twice"
+                    );
+                }
+                given_slots[slot / 64] |= slot_bit;
                 row_clusters[i] = cluster_id;
                 row_positions[i] = index_in_cluster;
             }

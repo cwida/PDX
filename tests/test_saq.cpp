@@ -728,4 +728,97 @@ TEST(SAQLeafCentroidsTest, ReencodingMatchesABuildAroundLeafCentroids) {
     }
 }
 
+// A duplicate or a deleted row among as many rows as the live ones is refused before anything
+// changes
+TEST(SAQLeafCentroidsTest, ReencodingRejectsDuplicateOrDeletedRows) {
+    constexpr size_t d = TestUtils::MAX_D;
+    constexpr size_t deleted_row_id = 0;
+    const auto data = TestUtils::LoadTestData(d);
+    PDX::PDXIndexConfig config{
+        .num_dimensions = static_cast<uint32_t>(d),
+        .distance_metric = PDX::DistanceMetric::L2SQ,
+        .seed = TestUtils::SEED,
+        .normalize = true,
+        .sampling_fraction = 1.0f,
+        .hierarchical_indexing = true,
+    };
+    PDX::PDXIndexSAQ index(config);
+    index.BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+    index.Delete(deleted_row_id, /*logical_only=*/true);
+    std::vector<size_t> live_row_ids(TestUtils::N_TRAIN - 1);
+    std::iota(live_row_ids.begin(), live_row_ids.end(), deleted_row_id + 1);
+    const float* live_rows = data.train.data() + (deleted_row_id + 1) * d;
+    std::vector<float> stored_rows(live_row_ids.size() * d);
+    index.GetEmbeddingsFromIndexByRowIds(live_row_ids, stored_rows.data());
+
+    std::vector<size_t> duplicated_row_ids = live_row_ids;
+    duplicated_row_ids.back() = duplicated_row_ids.front();
+    EXPECT_THROW(
+        index.ReencodeAroundLeafCentroids(
+            duplicated_row_ids.data(), live_rows, duplicated_row_ids.size()
+        ),
+        std::invalid_argument
+    );
+    std::vector<size_t> with_deleted_row_ids = live_row_ids;
+    with_deleted_row_ids.back() = deleted_row_id;
+    EXPECT_THROW(
+        index.ReencodeAroundLeafCentroids(
+            with_deleted_row_ids.data(), live_rows, with_deleted_row_ids.size()
+        ),
+        std::invalid_argument
+    );
+
+    EXPECT_FALSE(index.HasCodesAroundLeafCentroids());
+    std::vector<float> rows_after(live_row_ids.size() * d);
+    index.GetEmbeddingsFromIndexByRowIds(live_row_ids, rows_after.data());
+    EXPECT_EQ(rows_after, stored_rows);
+}
+
+// The live rows given shuffled, their ids no longer contiguous after deletes, take the codes of an
+// index built with codes around the leaf centroids
+TEST(SAQLeafCentroidsTest, ReencodingTakesLiveRowsInAnyOrder) {
+    constexpr size_t d = TestUtils::MAX_D;
+    constexpr size_t row_id_step_deleted = 7;
+    const auto data = TestUtils::LoadTestData(d);
+    PDX::PDXIndexConfig config{
+        .num_dimensions = static_cast<uint32_t>(d),
+        .distance_metric = PDX::DistanceMetric::L2SQ,
+        .seed = TestUtils::SEED,
+        .normalize = true,
+        .sampling_fraction = 1.0f,
+        .hierarchical_indexing = true,
+    };
+    PDX::PDXIndexSAQ reencoded(config);
+    config.saq_codes_around_leaf_centroids = true;
+    PDX::PDXIndexSAQ built(config);
+    std::vector<size_t> live_row_ids;
+    for (PDX::PDXIndexSAQ* index : {&reencoded, &built}) {
+        index->BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+        for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; row_id += row_id_step_deleted) {
+            index->Delete(row_id, /*logical_only=*/true);
+        }
+    }
+    for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; ++row_id) {
+        if (row_id % row_id_step_deleted != 0) {
+            live_row_ids.push_back(row_id);
+        }
+    }
+
+    std::vector<size_t> shuffled_row_ids = live_row_ids;
+    std::shuffle(shuffled_row_ids.begin(), shuffled_row_ids.end(), std::mt19937(TestUtils::SEED));
+    std::vector<float> shuffled_rows(shuffled_row_ids.size() * d);
+    for (size_t i = 0; i < shuffled_row_ids.size(); ++i) {
+        std::copy_n(data.train.data() + shuffled_row_ids[i] * d, d, shuffled_rows.data() + i * d);
+    }
+    reencoded.ReencodeAroundLeafCentroids(
+        shuffled_row_ids.data(), shuffled_rows.data(), shuffled_row_ids.size()
+    );
+
+    std::vector<float> reencoded_rows(live_row_ids.size() * d);
+    std::vector<float> built_rows(live_row_ids.size() * d);
+    reencoded.GetEmbeddingsFromIndexByRowIds(live_row_ids, reencoded_rows.data());
+    built.GetEmbeddingsFromIndexByRowIds(live_row_ids, built_rows.data());
+    EXPECT_EQ(reencoded_rows, built_rows);
+}
+
 } // namespace
