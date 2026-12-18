@@ -155,7 +155,8 @@ INSTANTIATE_TEST_SUITE_P(
         "pdx_tree_u8",
         "pdx_saq3",
         "pdx_saq4",
-        "pdx_saq4_leaf"
+        "pdx_saq4_leaf",
+        "pdx_saq4_reencoded"
     ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );
@@ -271,7 +272,7 @@ TEST_P(StreamSerializationTest, LoadsTheSameIndexOnTheSamePruner) {
         MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
     PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
     auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
-    index->BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+    TestUtils::BuildIndexOfType(*index, index_type, data.train.data(), TestUtils::N_TRAIN);
     index->SetNProbe(16);
     // The save compacts these tombstones away.
     for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; row_id += 7) {
@@ -349,7 +350,7 @@ TEST_P(StreamSerializationTest, ResidentDataLoadSearchesThroughTheClusterSource)
         MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
     PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
     auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
-    index->BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+    TestUtils::BuildIndexOfType(*index, index_type, data.train.data(), TestUtils::N_TRAIN);
     index->SetNProbe(16);
 
     std::stringstream stream;
@@ -414,7 +415,7 @@ TEST_P(StreamSerializationTest, PagedDataIsTheStreamAfterTheResidentData) {
             MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
         PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
         auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
-        index->BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+        TestUtils::BuildIndexOfType(*index, index_type, data.train.data(), TestUtils::N_TRAIN);
         for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; row_id += 500) {
             index->Delete(row_id);
         }
@@ -461,7 +462,7 @@ TEST_P(StreamSerializationTest, LoadsAnIndexWithEmptyClusters) {
         MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
     PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
     auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
-    index->BuildIndex(rows.data(), TestUtils::N_TRAIN);
+    TestUtils::BuildIndexOfType(*index, index_type, rows.data(), TestUtils::N_TRAIN);
     index->SetNProbe(16);
     ASSERT_GT(TestUtils::CountEmptyClusters(*index), 0u);
 
@@ -500,7 +501,7 @@ TEST_P(StreamSerializationTest, KeepsMaxClusterSize) {
         MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
     PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
     auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
-    index->BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(*index, index_type, data.train.data(), n_build);
 
     std::stringstream stream;
     index->SaveToStream(stream);
@@ -540,7 +541,7 @@ TEST_P(StreamSerializationTest, EmptiedAndShrunkIndexTakesABulkReload) {
         MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
     PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
     auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
-    index->BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(*index, index_type, data.train.data(), n_build);
     for (size_t row_id = 0; row_id < n_build; ++row_id) {
         index->Delete(row_id);
     }
@@ -598,7 +599,7 @@ TEST_P(StreamSerializationTest, KeepsCentroidQuantization) {
             MakeSharedRotation(index_type, config, data.train.data(), TestUtils::N_TRAIN);
         PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
         auto index = BuildOnPruner(index_type, config, pruner, shared_rotation.saq_model);
-        index->BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+        TestUtils::BuildIndexOfType(*index, index_type, data.train.data(), TestUtils::N_TRAIN);
         index->SetNProbe(16);
 
         std::stringstream stream;
@@ -639,7 +640,8 @@ INSTANTIATE_TEST_SUITE_P(
         "flat",
         "pdx_saq3",
         "pdx_saq4",
-        "pdx_saq4_leaf"
+        "pdx_saq4_leaf",
+        "pdx_saq4_reencoded"
     ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );

@@ -205,7 +205,8 @@ INSTANTIATE_TEST_SUITE_P(
         "pdx_tree_u8",
         "pdx_saq3",
         "pdx_saq4",
-        "pdx_saq4_leaf"
+        "pdx_saq4_leaf",
+        "pdx_saq4_reencoded"
     ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );

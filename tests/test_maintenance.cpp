@@ -45,7 +45,7 @@ const std::string& IndexType() {
 
 // The tests of splits and merges skip it: its rows never move between clusters
 bool IndexTypeHasCodesAroundLeafCentroids() {
-    return IndexType() == "pdx_saq4_leaf";
+    return IndexType() == "pdx_saq4_leaf" || TestUtils::IsReencodedIndexType(IndexType());
 }
 
 // The least exhaustive recall of each index type on uniform rows, which PCA can't compact for SAQ
@@ -57,6 +57,7 @@ const std::map<std::string, float> MIN_EXHAUSTIVE_RECALL = {
     {"pdx_saq3", 0.25f},
     {"pdx_saq4", 0.55f},
     {"pdx_saq4_leaf", 0.55f},
+    {"pdx_saq4_reencoded", 0.55f},
 };
 
 PDX::PDXIndexConfig MakeConfig(size_t d) {
@@ -100,7 +101,7 @@ void RunInsertSingleAndSearch() {
     const size_t inserted_row_id = n_build;
 
     IndexT index(MakeConfig(D));
-    index.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), n_build);
     index.Append(inserted_row_id, data.train.data() + inserted_row_id * D);
     index.SetNProbe(0);
 
@@ -117,7 +118,7 @@ void RunInsertMultipleAndFilteredSearch() {
     const size_t n_build = TestUtils::N_TRAIN - n_insert;
 
     IndexT index(MakeConfig(D));
-    index.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), n_build);
 
     std::vector<size_t> inserted_ids;
     for (size_t i = 0; i < n_insert; ++i) {
@@ -151,7 +152,7 @@ void RunInsertDeleteAndSearch() {
     const size_t inserted_row_id = n_build;
 
     IndexT index(MakeConfig(D));
-    index.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), n_build);
     index.Append(inserted_row_id, data.train.data() + inserted_row_id * D);
     EXPECT_TRUE(index.Contains(inserted_row_id));
     EXPECT_TRUE(index.Delete(inserted_row_id));
@@ -173,7 +174,7 @@ void RunFilteredSearchExcludesDeleted() {
     const size_t n_build = TestUtils::N_TRAIN - n_insert;
 
     IndexT index(MakeConfig(D));
-    index.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), n_build);
 
     std::vector<size_t> inserted_ids;
     for (size_t i = 0; i < n_insert; ++i) {
@@ -207,7 +208,7 @@ void RunInsertDenseRegionForcesSplit() {
     const size_t n_build = TestUtils::N_TRAIN;
 
     IndexT index(MakeConfig(D));
-    index.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), n_build);
     const uint32_t clusters_before = index.GetNumClusters();
 
     const size_t n_insert = PDX::Cluster<PDX::F32>::DEFAULT_MAX_CAPACITY_LOWER_BOUND + 64;
@@ -249,7 +250,7 @@ void RunDeleteUntilMerge() {
     const size_t n_build = TestUtils::N_TRAIN;
 
     IndexT index(MakeConfig(D));
-    index.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), n_build);
     const uint32_t clusters_before = index.GetNumClusters();
     ASSERT_GT(clusters_before, 1u);
 
@@ -297,7 +298,7 @@ void RunMaintenanceAfterRestore(const std::string& index_type) {
     std::string path = TestUtils::TempPath("pdx_test_maintenance_" + index_type);
     {
         IndexT index(MakeConfig(D));
-        index.BuildIndex(data.train.data(), n_build);
+        TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), n_build);
         index.Save(path);
     }
     auto loaded = PDX::LoadPDXIndex(path);
@@ -387,7 +388,7 @@ void RunAppendCascadeThenDeleteHalf() {
     }
 
     IndexT index(MakeConfig(d));
-    index.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
     for (size_t row_id = n_build; row_id < n_total; row_id++) {
         index.Append(row_id, data.data() + row_id * d);
     }
@@ -451,7 +452,7 @@ void RunBuildThenDeleteHalf() {
     auto config = MakeConfig(d);
     config.num_clusters = 480;
     IndexT index(config);
-    index.BuildIndex(data.data(), n_total);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_total);
     index.SetNProbe(0);
     for (size_t row_id = 0; row_id < n_total; row_id += 2) {
         index.Delete(row_id);
@@ -499,7 +500,7 @@ void RunSearchWithKAboveLiveCount() {
     auto config = MakeConfig(d);
     config.num_clusters = 64;
     IndexT index(config);
-    index.BuildIndex(data.data(), n_total);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_total);
     index.SetNProbe(0);
     for (size_t row_id = 0; row_id < n_total; row_id++) {
         if (row_id % keep_every != 0) {
@@ -533,7 +534,7 @@ void RunAppendDuplicatesCreatesNoEmptyCluster() {
     }
 
     IndexT index(MakeConfig(d));
-    index.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
     const size_t empty_before = TestUtils::CountEmptyClusters(index);
     for (size_t i = 0; i < n_copies; i++) {
         index.Append(n_build + i, data.data());
@@ -569,7 +570,7 @@ void RunAppendsSplitAtMaxClusterSize() {
         auto config = MakeConfig(d);
         config.max_cluster_size = limit;
         IndexT index(config);
-        index.BuildIndex(data.data(), n_build);
+        TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
         for (size_t row_id = n_build; row_id < n_total; row_id++) {
             index.Append(row_id, data.data() + row_id * d);
         }
@@ -607,7 +608,7 @@ void RunBuildSplitsClustersAboveMaxClusterSize() {
         config.num_clusters = num_clusters;
         config.max_cluster_size = limit;
         IndexT index(config);
-        index.BuildIndex(data.data(), n_total);
+        TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_total);
         ExpectIndexHoldsExactly(index, n_total);
         uint32_t num_above = 0;
         for (uint32_t c = 0; c < index.GetNumClusters(); c++) {
@@ -672,12 +673,12 @@ void RunBulkAppendMatchesAppendWithoutSplits() {
     }
 
     IndexT appended(MakeConfig(D));
-    appended.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(appended, IndexType(), data.train.data(), n_build);
     for (const size_t row_id : row_ids) {
         appended.Append(row_id, data.train.data() + row_id * D);
     }
     IndexT bulk_appended(MakeConfig(D));
-    bulk_appended.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(bulk_appended, IndexType(), data.train.data(), n_build);
     bulk_appended.BulkAppend(row_ids.data(), data.train.data() + n_build * D, n_appended);
 
     ASSERT_EQ(bulk_appended.GetNumClusters(), appended.GetNumClusters());
@@ -724,7 +725,7 @@ void RunBulkAppendCascade() {
 
     for (const size_t batch_size : {n_total - n_build, size_t{1000}}) {
         IndexT index(MakeConfig(d));
-        index.BuildIndex(data.data(), n_build);
+        TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
         for (size_t first = n_build; first < n_total; first += batch_size) {
             const size_t count = std::min(batch_size, n_total - first);
             index.BulkAppend(row_ids.data() + first, data.data() + first * d, count);
@@ -768,7 +769,7 @@ void RunBulkAppendSplitsAtMaxClusterSize() {
     auto config = MakeConfig(d);
     config.max_cluster_size = max_cluster_size;
     IndexT index(config);
-    index.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
     index.BulkAppend(row_ids.data(), data.data() + n_build * d, row_ids.size());
     ExpectIndexHoldsExactly(index, n_total);
     EXPECT_LE(LargestClusterSize(index), max_cluster_size);
@@ -796,7 +797,7 @@ void RunBulkAppendRejectsInvalidIds() {
         value = uniform(gen);
     }
     IndexT index(MakeConfig(d));
-    index.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
 
     const float* batch = data.data() + n_build * d;
     for (const std::vector<size_t>& row_ids :
@@ -832,7 +833,7 @@ void RunDeleteOnlyRowOfCluster() {
     auto config = MakeConfig(d);
     config.num_clusters = n_build / 2;
     IndexT index(config);
-    index.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
     const uint32_t clusters_before = index.GetNumClusters();
 
     uint32_t single_row_cluster = clusters_before;
@@ -887,7 +888,7 @@ void RunBuildWithoutAppendHeadroom() {
     config.max_cluster_size = max_cluster_size;
     config.expect_appends = false;
     IndexT index(config);
-    index.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
     const uint32_t num_built_clusters = index.GetNumClusters();
     for (const auto& cluster : index.GetSearcher().pdx_data.clusters) {
         EXPECT_EQ(cluster.max_capacity, cluster.num_embeddings + 1);
@@ -925,7 +926,7 @@ void RunBuildCapsHeadroomAtMaxClusterSize() {
     auto config = MakeConfig(d);
     config.max_cluster_size = 256;
     IndexT index(config);
-    index.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
     for (const auto& cluster : index.GetSearcher().pdx_data.clusters) {
         const uint32_t n = cluster.num_embeddings;
         EXPECT_GT(cluster.max_capacity, n);
@@ -953,12 +954,12 @@ void RunShrinkToFit() {
         row_ids.push_back(row_id);
     }
     IndexT reference(MakeConfig(RESTRIDE_D));
-    reference.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(reference, IndexType(), data.data(), n_build);
     reference.BulkAppend(row_ids.data(), data.data() + n_build * RESTRIDE_D, row_ids.size());
     auto config = MakeConfig(RESTRIDE_D);
     config.max_cluster_size = 64;
     IndexT index(config);
-    index.BuildIndex(data.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.data(), n_build);
     index.BulkAppend(row_ids.data(), data.data() + n_build * RESTRIDE_D, row_ids.size());
     std::vector<size_t> live_row_ids;
     for (size_t row_id = 0; row_id < n_filled; row_id++) {
@@ -1000,7 +1001,7 @@ void RunSplitsAndMergesKeepStoredRows() {
     auto config = MakeConfig(D);
     config.max_cluster_size = 64;
     IndexT index(config);
-    index.BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), TestUtils::N_TRAIN);
     std::vector<size_t> kept_row_ids;
     for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; row_id += row_id_step_kept) {
         kept_row_ids.push_back(row_id);
@@ -1047,7 +1048,7 @@ void RunLogicalDeleteThenCheckClustersHealth() {
     auto config = MakeConfig(D);
     config.allocator = &allocator;
     IndexT index(config);
-    index.BuildIndex(data.train.data(), n_build);
+    TestUtils::BuildIndexOfType(index, IndexType(), data.train.data(), n_build);
     const uint32_t clusters_before = index.GetNumClusters();
     ASSERT_GT(clusters_before, 1u);
     EXPECT_EQ(index.GetNumEmbeddings(), n_build);
@@ -1104,7 +1105,8 @@ INSTANTIATE_TEST_SUITE_P(
         "pdx_tree_u8",
         "pdx_saq3",
         "pdx_saq4",
-        "pdx_saq4_leaf"
+        "pdx_saq4_leaf",
+        "pdx_saq4_reencoded"
     ),
     [](const ::testing::TestParamInfo<std::string>& info) { return info.param; }
 );

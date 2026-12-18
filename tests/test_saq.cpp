@@ -639,4 +639,54 @@ TEST(SAQPruningBoundTest, AppendsRecalibrateOnceTheIndexHasGrown) {
     EXPECT_EQ(epsilons(), recalibrated_epsilons);
 }
 
+// Re-encoding a global index around its leaf centroids gives the rows and results of an index
+// built with codes around them
+TEST(SAQLeafCentroidsTest, ReencodingMatchesABuildAroundLeafCentroids) {
+    constexpr size_t d = TestUtils::MAX_D;
+    const auto data = TestUtils::LoadTestData(d);
+    PDX::PDXIndexConfig config{
+        .num_dimensions = static_cast<uint32_t>(d),
+        .distance_metric = PDX::DistanceMetric::L2SQ,
+        .seed = TestUtils::SEED,
+        .normalize = true,
+        .sampling_fraction = 1.0f,
+        .hierarchical_indexing = true,
+    };
+    PDX::PDXIndexSAQ reencoded(config);
+    reencoded.BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+    config.saq_codes_around_leaf_centroids = true;
+    PDX::PDXIndexSAQ built(config);
+    built.BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+    std::vector<size_t> row_ids(TestUtils::N_TRAIN);
+    std::iota(row_ids.begin(), row_ids.end(), 0);
+
+    // A missing row is refused before anything changes
+    EXPECT_THROW(
+        reencoded.ReencodeAroundLeafCentroids(
+            row_ids.data() + 1, data.train.data() + d, TestUtils::N_TRAIN - 1
+        ),
+        std::invalid_argument
+    );
+    EXPECT_FALSE(reencoded.HasCodesAroundLeafCentroids());
+
+    reencoded.ReencodeAroundLeafCentroids(row_ids.data(), data.train.data(), TestUtils::N_TRAIN);
+    std::vector<float> reencoded_rows(TestUtils::N_TRAIN * d);
+    std::vector<float> built_rows(TestUtils::N_TRAIN * d);
+    reencoded.GetEmbeddingsFromIndexByRowIds(row_ids, reencoded_rows.data());
+    built.GetEmbeddingsFromIndexByRowIds(row_ids, built_rows.data());
+    EXPECT_EQ(reencoded_rows, built_rows);
+    reencoded.SetNProbe(PRUNING_TEST_N_PROBE);
+    built.SetNProbe(PRUNING_TEST_N_PROBE);
+    for (size_t q = 0; q < TestUtils::N_QUERIES; ++q) {
+        const auto reencoded_results =
+            reencoded.Search(data.queries.data() + q * d, TestUtils::KNN);
+        const auto built_results = built.Search(data.queries.data() + q * d, TestUtils::KNN);
+        ASSERT_EQ(reencoded_results.size(), built_results.size());
+        for (size_t i = 0; i < built_results.size(); ++i) {
+            EXPECT_EQ(reencoded_results[i].index, built_results[i].index) << "query " << q;
+            EXPECT_EQ(reencoded_results[i].distance, built_results[i].distance) << "query " << q;
+        }
+    }
+}
+
 } // namespace

@@ -1344,6 +1344,42 @@ class IVFUtils : public skmeans::AllocatorHolder {
         });
     }
 
+    // Re-encodes each range's rows, in place, around their cluster's stored centroid. positions
+    // holds each row's slot in its cluster
+    void ReencodeRowsAroundLeafCentroids(
+        IVF<SAQ>& ivf,
+        const float* embeddings,
+        const uint32_t* positions,
+        const uint32_t* rows_by_cluster,
+        const std::vector<ClusterAppendRange>& ranges
+    ) const {
+        const size_t d = ivf.num_dimensions;
+        const size_t values_per_embedding = ivf.GetValuesPerEmbedding();
+        executor.ParallelFor(ranges.size(), [&](size_t begin, size_t end, size_t /*worker*/) {
+            const SAQQuantizer saq_quantizer(d);
+            SAQEncodingScratch saq_scratch(d);
+            std::unique_ptr<pdx_data_t<SAQ>[]> encoded(new pdx_data_t<SAQ>[values_per_embedding]);
+            std::unique_ptr<float[]> decoded_leaf_centroid(new float[d]);
+            for (size_t r = begin; r < end; r++) {
+                const ClusterAppendRange& range = ranges[r];
+                auto& cluster = ivf.clusters[range.cluster_id];
+                const float* leaf_centroid =
+                    ivf.centroids.GetF32CentroidPtr(range.cluster_id, decoded_leaf_centroid.get());
+                for (uint32_t j = 0; j < range.num_rows; j++) {
+                    const uint32_t row = rows_by_cluster[range.first_row + j];
+                    saq_quantizer.EncodeEmbedding(
+                        embeddings + row * d,
+                        ivf.saq_model,
+                        encoded.get(),
+                        saq_scratch,
+                        leaf_centroid
+                    );
+                    cluster.ReplaceEmbedding(positions[row], encoded.get());
+                }
+            }
+        });
+    }
+
   private:
     // Reorders cluster_ids into a greedy nearest-neighbour path over their centroids, from the
     // first one
