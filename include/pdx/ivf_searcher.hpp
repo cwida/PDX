@@ -1364,10 +1364,10 @@ class PDXearch {
             float remaining_squared_norm = 0.0f;
             for (int chunk_idx = static_cast<int>(model.num_chunks) - 1; chunk_idx >= 0;
                  --chunk_idx) {
-                const float spread =
-                    std::sqrt(remaining_squared_norm * model.chunk_remaining_variances[chunk_idx]);
+                const float remaining_norm = std::sqrt(remaining_squared_norm);
                 search_cursor.saq_chunk_margins[chunk_idx] =
-                    spread > 0.0f ? pdx_data.saq_chunk_epsilons[chunk_idx] * spread : 0.0f;
+                    remaining_norm > 0.0f ? pdx_data.saq_chunk_epsilons[chunk_idx] * remaining_norm
+                                          : 0.0f;
                 remaining_squared_norm +=
                     search_cursor.saq_query->GetChunkSquaredNormsPtr()[chunk_idx];
             }
