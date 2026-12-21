@@ -155,10 +155,9 @@ TEST(LVQQuantizerTest, Int8QueryDistanceWithinItsBound) {
     ExpectInt8QueryDistanceWithinItsBound<4>();
 }
 
-// A centroid decodes within half a step of itself, and the int8 distance is within its bound of the
-// exact distance to the decoded centroid: each int8 value of the centred query is within half its
-// scale (the head's or the rest's) of the float one.
-TEST(PCALVQQuantizerTest, Int8QueryDistanceWithinItsBound) {
+// A centroid decodes within half a step of itself, and the int8 distance takes its inner product
+// with the query its int8 codes reconstruct, beside the float query's norm.
+TEST(PCALVQQuantizerTest, Int8DistanceMatchesReconstructedQuery) {
     for (size_t d : {7, 64, 65, 128, 384}) {
         SCOPED_TRACE("d=" + std::to_string(d));
         const auto vectors = skmeans::GenerateRandomVectors(3, d, -1.0f, 1.0f, 42);
@@ -174,21 +173,20 @@ TEST(PCALVQQuantizerTest, Int8QueryDistanceWithinItsBound) {
         quantizer.DequantizeEmbedding(codes.data(), params, decoded.data());
 
         const PDX::PCALVQInt8Query int8_query(query, static_cast<uint32_t>(d), centre);
-        float exact_distance = 0.0f;
-        float bound = 0.0f;
+        float reconstructed_inner_product = 0.0f;
         for (size_t j = 0; j < d; ++j) {
             EXPECT_LE(std::abs(centroid[j] - decoded[j]), 0.5f * params.quantization_step + 1e-5f);
-            const float difference = query[j] - decoded[j];
-            exact_distance += difference * difference;
             const float scale = j < PDX::LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES
                                     ? int8_query.GetHeadScale()
                                     : int8_query.GetRestScale();
-            bound += scale * (decoded[j] - centre[j] - params.quantization_base);
+            reconstructed_inner_product +=
+                scale * static_cast<float>(int8_query.GetCodesPtr()[j]) * (decoded[j] - centre[j]);
         }
+        const float squared_norms = int8_query.GetSquaredNorm() + params.dequantized_squared_norm;
         EXPECT_NEAR(
             quantizer.ComputeL2SQWithInt8Query(int8_query, codes.data(), params),
-            exact_distance,
-            bound + 1e-5f * (int8_query.GetSquaredNorm() + params.dequantized_squared_norm)
+            squared_norms - 2.0f * reconstructed_inner_product,
+            1e-5f * squared_norms
         );
     }
 }

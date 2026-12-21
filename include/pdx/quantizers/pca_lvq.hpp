@@ -56,7 +56,6 @@ class PCALVQInt8Query {
         }
         PDX_VECTORIZE_LOOP
         for (size_t i = 0; i < num_dimensions; ++i) {
-            sum += centred_query[i];
             squared_norm += centred_query[i] * centred_query[i];
         }
         PDX_VECTORIZE_LOOP
@@ -67,6 +66,8 @@ class PCALVQInt8Query {
         for (size_t i = head_dimensions; i < num_dimensions; ++i) {
             rest_codes_sum += codes[i];
         }
+        sum = head_scale * static_cast<float>(head_codes_sum) +
+              rest_scale * static_cast<float>(rest_codes_sum);
     }
 
     uint32_t GetNumDimensions() const { return num_dimensions; }
@@ -74,8 +75,9 @@ class PCALVQInt8Query {
     size_t GetPaddedCodesSize() const { return padded_codes_size; }
     float GetHeadScale() const { return head_scale; }
     float GetRestScale() const { return rest_scale; }
-    // Of query - centre
+    // Of query - centre as its int8 codes reconstruct it, the query the codes' dot products take
     float GetSum() const { return sum; }
+    // Of query - centre
     float GetSquaredNorm() const { return squared_norm; }
     // The sums of the head's and the rest's int8 codes, which the NEON LVQ8 kernel needs to undo
     // its code bias
