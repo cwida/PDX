@@ -259,6 +259,7 @@ jobs:
       CMAKE_GENERATOR: Ninja
       REGRESSION_CMAKE_ARGS: ${{ matrix.cmake-args }}
       DATA_URL: https://huggingface.co/datasets/lkuffo/mxbai-1024-100k/resolve/26d27c951218fd767f98806c8798c773bc28a9bf
+      SIFT_DATA_URL: https://huggingface.co/datasets/lkuffo/sift-128-100k/resolve/079936e937c134528ab07062c4da4f2900d0757c
     steps:
       - uses: actions/checkout@v4
         with:
@@ -272,6 +273,8 @@ jobs:
           path: |
             build-regression/data/mxbai_100k.bin
             build-regression/data/ground-truth-90k-9k-1k.bin
+            build-regression/data/sift_100k.bin
+            build-regression/data/sift-ground-truth-90k-9k-1k.bin
           key: regression-data-${{ hashFiles('pr/benchmarks/regression/*.sha256') }}
 
       - name: Download data and ground truth
@@ -281,6 +284,9 @@ jobs:
           cd build-regression/data
           curl -L --fail --retry 3 -o mxbai_100k.bin "$DATA_URL/mxbai-1024-100k.bin"
           curl -L --fail --retry 3 -o ground-truth-90k-9k-1k.bin "$DATA_URL/ground-truth-90k-9k-1k.bin"
+          curl -L --fail --retry 3 -o sift_100k.bin "$SIFT_DATA_URL/sift-128-100k.bin"
+          curl -L --fail --retry 3 -o sift-ground-truth-90k-9k-1k.bin \
+            "$SIFT_DATA_URL/sift-ground-truth-90k-9k-1k.bin"
           sha256sum -c "$GITHUB_WORKSPACE"/pr/benchmarks/regression/*.sha256
 
       - name: Check out the base

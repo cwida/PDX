@@ -40,7 +40,7 @@ def exact_knn(points, queries, k):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Exact ground truth of the PDX regression benchmarks on mxbai-1024-100k"
+        description="Exact ground truth of the PDX regression benchmarks on a 100k-row dataset"
     )
     parser.add_argument(
         "--data", type=Path, default=REPO_ROOT / "build-regression" / "data" / "mxbai_100k.bin"
@@ -50,9 +50,10 @@ def main():
         type=Path,
         default=REPO_ROOT / "build-regression" / "data" / "ground-truth-90k-9k-1k.bin",
     )
+    parser.add_argument("--dimensions", type=int, default=D)
     args = parser.parse_args()
 
-    data = np.fromfile(args.data, dtype=np.float32).reshape(-1, D)
+    data = np.fromfile(args.data, dtype=np.float32).reshape(-1, args.dimensions)
     assert len(data) == N_BASE + N_INSERT + N_QUERIES, f"expected 100,000 rows, got {len(data)}"
     queries = data[-N_QUERIES:]
     rng = np.random.default_rng(SEED)
