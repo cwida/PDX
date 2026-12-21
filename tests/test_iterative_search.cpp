@@ -199,6 +199,34 @@ TEST_P(IterativeSearchTest, SharedSAQQueryMatchesOwnEncoding) {
     }
 }
 
+// A preset order needs distances to centroids only on an SAQ index with codes around its leaf
+// centroids, and an index takes as many of its ids as it has clusters: one order sized for the
+// largest of several indexes serves them all.
+TEST_P(IterativeSearchTest, PresetOrderNeedsDistancesOnlyForLeafCodes) {
+    auto data = TestUtils::LoadTestData(D);
+    auto index = TestUtils::BuildIndex(GetParam(), data.train.data(), TestUtils::N_TRAIN, D);
+    const float* query = data.queries.data();
+    const auto clusters_access_order = index->GetClustersAccessOrder(query);
+    const auto drain = [&](const PDX::ClustersAccessOrder& order) {
+        PDX::TopKHeap top_k_heap;
+        auto cursor =
+            index->BeginIterativeSearch(query, TestUtils::KNN, top_k_heap, nullptr, false, &order);
+        return Drain(*cursor, top_k_heap, TestUtils::KNN, 5);
+    };
+    PDX::ClustersAccessOrder longer = clusters_access_order;
+    longer.cluster_ids.push_back(0);
+    PDX::ClustersAccessOrder ids_only = clusters_access_order;
+    ids_only.distances_to_centroids.clear();
+
+    const auto results = drain(clusters_access_order);
+    ExpectSameResults(results, drain(longer));
+    if (index->HasCodesAroundLeafCentroids()) {
+        EXPECT_THROW(drain(ids_only), std::invalid_argument);
+    } else {
+        ExpectSameResults(results, drain(ids_only));
+    }
+}
+
 // A cursor over a shared evaluator returns what a cursor filtered by the passing row ids returns,
 // for every query that shares the evaluator.
 TEST_P(IterativeSearchTest, SharedEvaluatorMatchesPassingRowIds) {
