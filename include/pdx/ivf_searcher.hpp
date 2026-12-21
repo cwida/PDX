@@ -1168,7 +1168,8 @@ class PDXearch {
         std::unique_ptr<float[]> query;
         std::unique_ptr<quantized_embedding_t[]> quantized_query;
         const quantized_embedding_t* prepared_query = nullptr;
-        std::unique_ptr<SAQQuery> saq_query;
+        const SAQQuery* saq_query = nullptr;
+        std::unique_ptr<SAQQuery> owned_saq_query;
         const ClusterSketchQueryTable* shared_sketch_query_table = nullptr;
         std::unique_ptr<ClusterSketchQueryTable> owned_sketch_query_table;
         std::unique_ptr<ClusterSketchQuery> sketch_query;
@@ -1185,7 +1186,9 @@ class PDXearch {
 
     // `clusters_access_order`: the query's GetClustersAccessOrder, to skip ranking the clusters
     // again (nullptr: rank). `sketch_query_table`: the query's ClusterSketchQueryTable, shared by
-    // the searches of many indexes (nullptr: built at the first sketch check).
+    // the searches of many indexes (nullptr: built at the first sketch check). `saq_query`: the
+    // query's SAQQuery, shared by the searches of the indexes on one SAQ fit (nullptr: encoded
+    // here).
     [[nodiscard]] IterativeSearch<false> BeginIterativeSearch(
         const float* PDX_RESTRICT raw_query,
         uint32_t k,
@@ -1193,7 +1196,8 @@ class PDXearch {
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
+        const ClusterSketchQueryTable* sketch_query_table = nullptr,
+        const SAQQuery* saq_query = nullptr
     ) {
         IterativeSearch<false> search_cursor(*this, k, top_k_heap, nullptr);
         InitializeSearchCursor(
@@ -1203,7 +1207,8 @@ class PDXearch {
             /*num_clusters_to_probe=*/std::nullopt,
             clusters_access_order,
             ranking_query,
-            sketch_query_table
+            sketch_query_table,
+            saq_query
         );
         return search_cursor;
     }
@@ -1216,7 +1221,8 @@ class PDXearch {
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
+        const ClusterSketchQueryTable* sketch_query_table = nullptr,
+        const SAQQuery* saq_query = nullptr
     ) {
         assert(evaluator);
         IterativeSearch<true> search_cursor(*this, k, top_k_heap, evaluator.get());
@@ -1228,7 +1234,8 @@ class PDXearch {
             /*num_clusters_to_probe=*/std::nullopt,
             clusters_access_order,
             ranking_query,
-            sketch_query_table
+            sketch_query_table,
+            saq_query
         );
         return search_cursor;
     }
@@ -1243,7 +1250,8 @@ class PDXearch {
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
+        const ClusterSketchQueryTable* sketch_query_table = nullptr,
+        const SAQQuery* saq_query = nullptr
     ) {
         IterativeSearch<true> search_cursor(*this, k, top_k_heap, &evaluator);
         InitializeSearchCursor(
@@ -1253,7 +1261,8 @@ class PDXearch {
             /*num_clusters_to_probe=*/std::nullopt,
             clusters_access_order,
             ranking_query,
-            sketch_query_table
+            sketch_query_table,
+            saq_query
         );
         return search_cursor;
     }
@@ -1290,6 +1299,19 @@ class PDXearch {
         std::unique_ptr<float[]> query(new float[pdx_data.num_dimensions]);
         TransformQuery(raw_query, is_query_transformed, query.get());
         return pdx_data.CreateClusterSketchQueryTable(query.get());
+    }
+
+    [[nodiscard]] std::unique_ptr<SAQQuery> CreateSAQQuery(
+        const float* PDX_RESTRICT raw_query,
+        bool is_query_transformed
+    ) {
+        if constexpr (Q != SAQ) {
+            return nullptr;
+        } else {
+            std::unique_ptr<float[]> query(new float[pdx_data.num_dimensions]);
+            TransformQuery(raw_query, is_query_transformed, query.get());
+            return std::make_unique<SAQQuery>(query.get(), pdx_data.saq_model);
+        }
     }
 
     // The query's distance to every centroid, unsorted (out holds num_clusters floats): to rank
@@ -1333,7 +1355,8 @@ class PDXearch {
         std::optional<size_t> num_clusters_to_probe,
         const ClustersAccessOrder* preset_clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
+        const ClusterSketchQueryTable* sketch_query_table = nullptr,
+        const SAQQuery* saq_query = nullptr
     ) {
         const size_t d = pdx_data.num_dimensions;
         if (sketch_query_table != nullptr && pdx_data.HasSketches() &&
@@ -1359,7 +1382,17 @@ class PDXearch {
             search_cursor.prepared_query = search_cursor.quantized_query.get();
         } else if constexpr (Q == SAQ) {
             const SAQModel& model = pdx_data.saq_model;
-            search_cursor.saq_query = std::make_unique<SAQQuery>(search_cursor.query.get(), model);
+            if (saq_query == nullptr) {
+                search_cursor.owned_saq_query =
+                    std::make_unique<SAQQuery>(search_cursor.query.get(), model);
+                saq_query = search_cursor.owned_saq_query.get();
+            } else if (saq_query->GetNumDimensions() != model.num_dimensions) {
+                throw std::invalid_argument(
+                    "SAQQuery built for " + std::to_string(saq_query->GetNumDimensions()) +
+                    " dimensions, the index has " + std::to_string(model.num_dimensions)
+                );
+            }
+            search_cursor.saq_query = saq_query;
             search_cursor.saq_chunk_margins.reset(new float[model.num_chunks]);
             float remaining_squared_norm = 0.0f;
             for (int chunk_idx = static_cast<int>(model.num_chunks) - 1; chunk_idx >= 0;

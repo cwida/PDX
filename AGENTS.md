@@ -139,8 +139,9 @@ choice. Suggest an update when a rule here or a comment has gone stale.
 - Tombstones never enter the heap, also while it holds fewer than k rows.
 - Per-query work happens once per query, not once per index (DuckIR ranks one query on every row group's index): the
   ranking entry points (`BeginIterativeSearch*`, `GetDistancesToCentroids`, `GetClustersAccessOrder`) take an optional
-  pre-built object as a defaulted last parameter (`CentroidRankingQuery`, `ClusterSketchQueryTable`); null means the
-  index builds its own. A new query-side transform that depends only on the transformed query follows that shape.
+  pre-built object as a defaulted last parameter (`CentroidRankingQuery`, `ClusterSketchQueryTable`, `SAQQuery`); null
+  means the index builds its own. A new query-side transform that depends only on the transformed query follows that
+  shape.
 - Filters arrive as an id list (`PredicateEvaluator`; for many queries `CreateSharedPredicateEvaluator`, which
   outlives their cursors). A cluster without a passing row is never queued, so it doesn't count in `Next(n)`.
 - The marking loops (`MarkPassingRows`, ...) take their pointers without `PDX_RESTRICT`: with it, clang vectorizes

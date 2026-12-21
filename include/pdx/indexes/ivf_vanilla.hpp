@@ -120,6 +120,8 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     // centroids of every index it ranks (see CentroidRankingQuery; nullptr: encoded here).
     // sketch_query_table: for DuckIR, the query's cluster sketch table, built once for every index
     // it searches (see ClusterSketchQueryTable; nullptr: built here; ignored without sketches).
+    // saq_query: for DuckIR, the query encoded once for every index on one SAQ fit (see
+    // CreateSAQQuery; nullptr: encoded here; ignored by indexes that are not SAQ).
     virtual std::unique_ptr<IIterativeSearch> BeginIterativeSearch(
         const float* query_embedding,
         uint32_t knn,
@@ -128,7 +130,8 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
+        const ClusterSketchQueryTable* sketch_query_table = nullptr,
+        const SAQQuery* saq_query = nullptr
     ) const = 0;
     // Builds the evaluator of passing_row_ids once, for the filtered searches of many queries.
     virtual std::unique_ptr<PredicateEvaluator> CreateSharedPredicateEvaluator(
@@ -144,7 +147,8 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
+        const ClusterSketchQueryTable* sketch_query_table = nullptr,
+        const SAQQuery* saq_query = nullptr
     ) const = 0;
     // Writes the embeddings of row_ids as the index stores them (normalized and rotated; u8
     // dequantized), row-major into out (row_ids.size() x num_dimensions), in the order of row_ids.
@@ -169,6 +173,14 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     // For DuckIR: the sketch_query_table of BeginIterativeSearch*, built once per query for every
     // index that shares this one's rotation and seed (nullptr: the index has no sketches).
     virtual std::unique_ptr<ClusterSketchQueryTable> CreateClusterSketchQueryTable(
+        const float* /*query_embedding*/,
+        bool /*is_query_transformed*/ = false
+    ) const {
+        return nullptr;
+    }
+    // For DuckIR: the saq_query of BeginIterativeSearch*, encoded once per query for every index on
+    // this one's SAQ fit (nullptr: the index is not SAQ).
+    virtual std::unique_ptr<SAQQuery> CreateSAQQuery(
         const float* /*query_embedding*/,
         bool /*is_query_transformed*/ = false
     ) const {
@@ -448,7 +460,8 @@ class PDXIndex : public IPDXIndex {
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
+        const ClusterSketchQueryTable* sketch_query_table = nullptr,
+        const SAQQuery* saq_query = nullptr
     ) const override {
         if (!passing_row_ids) {
             return std::make_unique<typename PDXearch<Q>::template IterativeSearch<false>>(
@@ -459,7 +472,8 @@ class PDXIndex : public IPDXIndex {
                     is_query_transformed,
                     clusters_access_order,
                     ranking_query,
-                    sketch_query_table
+                    sketch_query_table,
+                    saq_query
                 )
             );
         }
@@ -474,7 +488,8 @@ class PDXIndex : public IPDXIndex {
                 is_query_transformed,
                 clusters_access_order,
                 ranking_query,
-                sketch_query_table
+                sketch_query_table,
+                saq_query
             )
         );
     }
@@ -493,7 +508,8 @@ class PDXIndex : public IPDXIndex {
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* sketch_query_table = nullptr
+        const ClusterSketchQueryTable* sketch_query_table = nullptr,
+        const SAQQuery* saq_query = nullptr
     ) const override {
         return std::make_unique<typename PDXearch<Q>::template IterativeSearch<true>>(
             searcher->BeginFilteredIterativeSearch(
@@ -504,7 +520,8 @@ class PDXIndex : public IPDXIndex {
                 is_query_transformed,
                 clusters_access_order,
                 ranking_query,
-                sketch_query_table
+                sketch_query_table,
+                saq_query
             )
         );
     }
@@ -547,6 +564,13 @@ class PDXIndex : public IPDXIndex {
         bool is_query_transformed = false
     ) const override {
         return searcher->CreateClusterSketchQueryTable(query_embedding, is_query_transformed);
+    }
+
+    std::unique_ptr<SAQQuery> CreateSAQQuery(
+        const float* query_embedding,
+        bool is_query_transformed = false
+    ) const override {
+        return searcher->CreateSAQQuery(query_embedding, is_query_transformed);
     }
 
     void SetNProbe(uint32_t n_probe) override { searcher->SetNProbe(n_probe); }
