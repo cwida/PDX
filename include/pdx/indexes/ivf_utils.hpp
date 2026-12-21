@@ -958,18 +958,19 @@ class IVFUtils : public skmeans::AllocatorHolder {
     }
 
     // The pruning bound of an SAQ index. After 64-dim chunk k a vector is pruned when its running
-    // estimate exceeds the k-th distance plus eps_k * |q_c unseen| * sqrt(unseen residual
-    // variance), q_c being the query minus the mean. The running estimate already holds |q_c|^2 and
-    // |r|^2: the final one is it minus 2 <q_c, y> over the unseen dimensions, which the margin must
-    // cover. SAQ (Li et al., arXiv 2509.12086, Section 4.3) also prunes between segments, but
-    // bounds that inner product with Chebyshev's inequality, as if it averaged zero. For the near
-    // neighbours that pruning must keep it does not: they point towards the query, so that bound
-    // drops them. As in DADE (Deng et al., arXiv 2411.17229), eps_k is estimated from the data at a
-    // significance level instead: the (1 - significance) quantile of the ratio over rows of the
-    // index as queries, each against its SAQ_CALIBRATION_NEIGHBORS nearest neighbours by estimate
-    // in its SAQ_CALIBRATION_CLUSTERS nearest clusters (DADE samples pairs uniformly; these are the
-    // pairs pruning must keep). pseudo_queries are transformed; their row ids (or null) keep each
-    // one from being its own neighbour.
+    // estimate exceeds the k-th distance plus eps_k * |q_c unseen|, q_c being the query minus the
+    // mean. The running estimate already holds |q_c|^2 and |r|^2: the final one is it minus
+    // 2 <q_c, y> over the unseen dimensions, which the margin must cover. SAQ (Li et al., arXiv
+    // 2509.12086, Section 4.3) also prunes between segments, but bounds that inner product with
+    // Chebyshev's inequality, as if it averaged zero. For the near neighbours that pruning must
+    // keep it does not: they point towards the query, so that bound drops them. As in DADE (Deng et
+    // al., arXiv 2411.17229), eps_k is estimated from the data instead: from the ratio of that
+    // unseen term to |q_c unseen|, over rows of the index as queries, each against its
+    // SAQ_CALIBRATION_NEIGHBORS nearest neighbours by estimate in its SAQ_CALIBRATION_CLUSTERS
+    // nearest clusters (DADE samples pairs uniformly; these are the pairs pruning must keep),
+    // jointly over the chunks: significance bounds the chance that a neighbour exceeds any margin.
+    // pseudo_queries are transformed; their row ids (or null) keep each one from being its own
+    // neighbour.
     void CalibrateSAQPruningBound(
         IVF<SAQ>& index,
         const float* pseudo_queries,
@@ -1096,46 +1097,107 @@ class IVFUtils : public skmeans::AllocatorHolder {
                         }
                         chunk_dots[chunk_idx] = dot;
                     }
-                    // The unseen term and its spread after each chunk, as the search's margins
+                    // The unseen term and the query's unseen norm after each chunk, as the search's
+                    // margins
                     float unseen_term = 0.0f;
                     float unseen_squared_norm = 0.0f;
                     for (int chunk_idx = static_cast<int>(num_chunks) - 2; chunk_idx >= 0;
                          --chunk_idx) {
                         unseen_term += 2.0f * chunk_dots[chunk_idx + 1];
                         unseen_squared_norm += query.GetChunkSquaredNormsPtr()[chunk_idx + 1];
-                        const float spread = std::sqrt(
-                            unseen_squared_norm * model.chunk_remaining_variances[chunk_idx]
-                        );
+                        const float unseen_norm = std::sqrt(unseen_squared_norm);
                         neighbor_ratios[static_cast<size_t>(chunk_idx) * ratios_per_chunk] =
-                            spread > 0.0f ? unseen_term / spread : missing_ratio;
+                            unseen_norm > 0.0f ? unseen_term / unseen_norm : missing_ratio;
                     }
                 }
             }
         });
 
-        // The quantile with linear interpolation between the sorted ratios
-        for (uint32_t chunk_idx = 0; chunk_idx + 1 < num_chunks; ++chunk_idx) {
-            float* chunk_ratios = ratios.get() + static_cast<size_t>(chunk_idx) * ratios_per_chunk;
-            float* chunk_ratios_end =
-                std::remove_if(chunk_ratios, chunk_ratios + ratios_per_chunk, [](float r) {
-                    return std::isnan(r);
-                });
-            const auto num_ratios = static_cast<size_t>(chunk_ratios_end - chunk_ratios);
-            if (num_ratios == 0) {
-                index.saq_chunk_epsilons[chunk_idx] = 0.0f;
-                continue;
-            }
-            std::sort(chunk_ratios, chunk_ratios_end);
-            const double rank = (1.0 - significance) * static_cast<double>(num_ratios - 1);
-            const auto lower = static_cast<size_t>(rank);
-            const size_t upper = std::min(lower + 1, num_ratios - 1);
-            index.saq_chunk_epsilons[chunk_idx] = static_cast<float>(
-                chunk_ratios[lower] +
-                (chunk_ratios[upper] - chunk_ratios[lower]) * (rank - static_cast<double>(lower))
-            );
-        }
+        CalibrateChunkEpsilonsJointly(
+            ratios.get(),
+            ratios_per_chunk,
+            SAQ_CALIBRATION_NEIGHBORS,
+            num_chunks - 1,
+            significance,
+            index.saq_chunk_epsilons.get()
+        );
         // The last chunk prunes at the k-th distance itself
         index.saq_chunk_epsilons[num_chunks - 1] = 0.0f;
+    }
+
+    // eps_k for each of num_cutoffs chunks, from ratios[k * num_pairs + pair], NaN where missing. A
+    // pair is a pseudo-query and one of its neighbours, pairs_per_query consecutive pairs each.
+    // Each chunk's scale is the (1 - significance) quantile of its ratios over the even
+    // pseudo-queries; one multiplier, the (1 - significance) quantile over the odd ones of each
+    // pair's largest ratio to a scale, makes significance the chance that a pair exceeds any eps_k
+    void CalibrateChunkEpsilonsJointly(
+        const float* ratios,
+        const size_t num_pairs,
+        const size_t pairs_per_query,
+        const uint32_t num_cutoffs,
+        const double significance,
+        float* epsilons
+    ) const {
+        // Interpolated between the sorted values that are not NaN; NaN when none is
+        const auto quantile = [significance](float* values, size_t num_values) {
+            float* values_end = std::remove_if(values, values + num_values, [](float value) {
+                return std::isnan(value);
+            });
+            const auto num_finite = static_cast<size_t>(values_end - values);
+            if (num_finite == 0) {
+                return std::numeric_limits<float>::quiet_NaN();
+            }
+            std::sort(values, values_end);
+            const double rank = (1.0 - significance) * static_cast<double>(num_finite - 1);
+            const auto lower = static_cast<size_t>(rank);
+            const size_t upper = std::min(lower + 1, num_finite - 1);
+            return static_cast<float>(
+                values[lower] +
+                (values[upper] - values[lower]) * (rank - static_cast<double>(lower))
+            );
+        };
+        // A single pseudo-query sets both the scales and the multiplier
+        const bool splits_pseudo_queries = num_pairs > pairs_per_query;
+        const auto is_scale_pair = [&](size_t pair) {
+            return !splits_pseudo_queries || (pair / pairs_per_query) % 2 == 0;
+        };
+        auto values = skmeans::AllocateBuffer<float>(GetAllocator(), num_pairs);
+        for (uint32_t cutoff = 0; cutoff < num_cutoffs; ++cutoff) {
+            const float* cutoff_ratios = ratios + static_cast<size_t>(cutoff) * num_pairs;
+            size_t num_values = 0;
+            for (size_t pair = 0; pair < num_pairs; ++pair) {
+                if (is_scale_pair(pair)) {
+                    values[num_values++] = cutoff_ratios[pair];
+                }
+            }
+            const float scale = quantile(values.get(), num_values);
+            epsilons[cutoff] = std::isnan(scale) ? 0.0f : scale;
+        }
+        size_t num_values = 0;
+        for (size_t pair = 0; pair < num_pairs; ++pair) {
+            if (splits_pseudo_queries && is_scale_pair(pair)) {
+                continue;
+            }
+            float largest = std::numeric_limits<float>::quiet_NaN();
+            for (uint32_t cutoff = 0; cutoff < num_cutoffs; ++cutoff) {
+                const float ratio = ratios[static_cast<size_t>(cutoff) * num_pairs + pair];
+                // A chunk whose scale is not positive keeps it as its eps
+                if (epsilons[cutoff] > 0.0f && !std::isnan(ratio)) {
+                    const float scaled = ratio / epsilons[cutoff];
+                    largest = std::isnan(largest) ? scaled : std::max(largest, scaled);
+                }
+            }
+            values[num_values++] = largest;
+        }
+        const float multiplier = quantile(values.get(), num_values);
+        if (std::isnan(multiplier)) {
+            return;
+        }
+        for (uint32_t cutoff = 0; cutoff < num_cutoffs; ++cutoff) {
+            if (epsilons[cutoff] > 0.0f) {
+                epsilons[cutoff] *= multiplier;
+            }
+        }
     }
 
     void AssignToNearestCentroids(

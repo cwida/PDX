@@ -59,7 +59,6 @@ struct SAQModel {
     std::unique_ptr<uint32_t[]> chunk_widths;
     std::unique_ptr<uint32_t[]> chunk_segments;
     std::unique_ptr<float[]> chunk_code_centers;
-    std::unique_ptr<float[]> chunk_remaining_variances;
     // Where each chunk's record starts in an encoded embedding; the last entry is the records' size
     std::unique_ptr<size_t[]> chunk_record_offsets;
 
@@ -70,8 +69,8 @@ struct SAQModel {
     SAQModel(const SAQModel& other)
         : num_dimensions(other.num_dimensions), bits_per_dimension(other.bits_per_dimension),
           rotated_mean(CopyArray(other.rotated_mean, other.num_dimensions)),
-          num_segments(other.num_segments), segments(CopyArray(other.segments, other.num_segments)),
-          chunk_remaining_variances(CopyArray(other.chunk_remaining_variances, other.num_chunks)) {
+          num_segments(other.num_segments),
+          segments(CopyArray(other.segments, other.num_segments)) {
         ComputeChunks();
     }
 
@@ -93,7 +92,7 @@ struct SAQModel {
 
     size_t GetInMemorySizeInBytes() const {
         return sizeof(*this) + num_dimensions * sizeof(float) + num_segments * sizeof(SAQSegment) +
-               num_chunks * (2 * sizeof(uint32_t) + 2 * sizeof(float)) +
+               num_chunks * (2 * sizeof(uint32_t) + sizeof(float)) +
                (num_chunks + 1) * sizeof(size_t);
     }
 
@@ -134,10 +133,6 @@ struct SAQModel {
             WriteValue(out, segments[segment_idx].width);
             WriteValue(out, segments[segment_idx].scale);
         }
-        out.write(
-            reinterpret_cast<const char*>(chunk_remaining_variances.get()),
-            static_cast<std::streamsize>(num_chunks * sizeof(float))
-        );
     }
 
     template <class Reader>
@@ -155,8 +150,6 @@ struct SAQModel {
             segments[segment_idx].scale = ReadValue<float>(reader);
         }
         ComputeChunks();
-        chunk_remaining_variances.reset(new float[num_chunks]);
-        reader.Read(chunk_remaining_variances.get(), num_chunks * sizeof(float));
     }
 };
 
@@ -235,7 +228,6 @@ class SAQQuantizer : public Quantizer {
 
         fit.rotation = skmeans::AllocateBuffer<float>(allocator, static_cast<size_t>(d) * d);
         Eigen::Map<eigen_matrix_t> rotation(fit.rotation.get(), d, d);
-        std::unique_ptr<double[]> rotated_variances(new double[d]());
         for (uint32_t segment_idx = 0; segment_idx < model.num_segments; ++segment_idx) {
             const SAQSegment& segment = model.segments[segment_idx];
             const uint32_t length = segment.end - segment.start;
@@ -252,27 +244,11 @@ class SAQQuantizer : public Quantizer {
             );
             rotation.middleCols(segment.start, length) =
                 basis.middleCols(segment.start, length) * segment_rotation;
-            // diag(P^T diag(eigenvalues) P): the variance of each rotated dimension
-            for (uint32_t j = 0; j < length; ++j) {
-                for (uint32_t i = 0; i < length; ++i) {
-                    const double weight = segment_rotation(i, j);
-                    rotated_variances[segment.start + j] +=
-                        weight * weight * eigenvalues[segment.start + i];
-                }
-            }
         }
 
         model.rotated_mean.reset(new float[d]);
         Eigen::Map<Eigen::RowVectorXf>(model.rotated_mean.get(), d).noalias() =
             Eigen::Map<const Eigen::RowVectorXf>(mean.get(), d) * rotation;
-        model.chunk_remaining_variances.reset(new float[model.num_chunks]);
-        for (uint32_t chunk_idx = 0; chunk_idx < model.num_chunks; ++chunk_idx) {
-            double remaining = 0.0;
-            for (uint32_t j = (chunk_idx + 1) * SAQ_CHUNK_SIZE; j < d; ++j) {
-                remaining += rotated_variances[j];
-            }
-            model.chunk_remaining_variances[chunk_idx] = static_cast<float>(remaining);
-        }
         return fit;
     }
 

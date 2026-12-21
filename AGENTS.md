@@ -188,8 +188,9 @@ choice. Suggest an update when a rule here or a comment has gone stale.
 - `saq_codes_around_leaf_centroids` codes rows around their cluster's centroid: they never split, merge or move.
   `ReencodeAroundLeafCentroids` converts a global index.
 - `FindBestScale` (exact extended RaBitQ) runs only in the fit; per-row encoding uses the small scale grid.
-- The pruning bound's ε is calibrated on data at `saq_pruning_significance`; `Append`/`BulkAppend` recalibrate once
-  the live rows reach `SAQ_RECALIBRATION_GROWTH_FACTOR` times `num_embeddings_at_calibration`.
+- The pruning bound's ε is calibrated on data jointly over the cutoffs: `saq_pruning_significance` is the chance a
+  neighbour exceeds any margin. `Append`/`BulkAppend` recalibrate once the live rows reach
+  `SAQ_RECALIBRATION_GROWTH_FACTOR` times `num_embeddings_at_calibration`.
 - An SAQ index on an external pruner or on transformed data needs the shared model (`PDXIndex(config, pruner,
   model)`); without one it throws.
 - The scans read and write up to `SAQ_SCAN_PADDING` lanes past the last vector: size their buffers for it.
