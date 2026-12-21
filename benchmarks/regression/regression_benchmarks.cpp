@@ -39,6 +39,23 @@ constexpr uint32_t MISSING = UINT32_MAX;
 
 constexpr const char* DATA_FILE = "mxbai_100k.bin";
 constexpr const char* GROUND_TRUTH_FILE = "ground-truth-90k-9k-1k.bin";
+
+// 100,000 rows laid out as DATA_FILE, and their ground truth laid out as GROUND_TRUTH_FILE
+struct Dataset {
+    const char* name;
+    const char* data_file;
+    const char* ground_truth_file;
+    size_t num_dimensions;
+};
+constexpr Dataset MXBAI{"mxbai", DATA_FILE, GROUND_TRUTH_FILE, D};
+constexpr Dataset SIFT{"sift", "sift_100k.bin", "sift-ground-truth-90k-9k-1k.bin", 128};
+constexpr Dataset ROW_GROUP_DATASETS[] = {MXBAI, SIFT};
+
+// DuckIR's layout of the base rows: one SAQ fit, shared by an index per row group
+constexpr size_t NUM_ROW_GROUPS = 4;
+constexpr size_t ROW_GROUP_SIZE = N_BASE / NUM_ROW_GROUPS;
+constexpr size_t ROW_GROUP_ROWS_PER_CLUSTER = 256;
+constexpr uint32_t ROW_GROUP_N_PROBE = 8;
 constexpr char GROUND_TRUTH_MAGIC[4] = {'P', 'D', 'X', 'G'};
 constexpr uint32_t GROUND_TRUTH_VERSION = 1;
 constexpr const char* SELECTIVITY_LABELS[] = {"0.1%", "1%", "10%", "50%", "90%", "99%"};
@@ -80,14 +97,18 @@ T ReadValue(std::ifstream& file, const std::string& path) {
     return value;
 }
 
-std::vector<float> LoadData(const std::string& data_dir) {
-    const std::string path = data_dir + "/" + DATA_FILE;
+std::vector<float> LoadData(const std::string& data_dir, const Dataset& dataset = MXBAI) {
+    const std::string path = data_dir + "/" + dataset.data_file;
     std::ifstream file(path, std::ios::binary | std::ios::ate);
-    const auto n_bytes = static_cast<std::streamsize>(N_ROWS * D * sizeof(float));
+    const auto n_bytes =
+        static_cast<std::streamsize>(N_ROWS * dataset.num_dimensions * sizeof(float));
     if (!file || file.tellg() != n_bytes) {
-        throw std::runtime_error(path + " is missing or is not 100,000 x 1024 float32");
+        throw std::runtime_error(
+            path + " is missing or is not 100,000 x " + std::to_string(dataset.num_dimensions) +
+            " float32"
+        );
     }
-    std::vector<float> data(N_ROWS * D);
+    std::vector<float> data(N_ROWS * dataset.num_dimensions);
     file.seekg(0);
     ReadExactly(file, data.data(), data.size() * sizeof(float), path);
     return data;
@@ -105,8 +126,8 @@ struct GroundTruth {
     std::vector<Filter> filters;
 };
 
-GroundTruth LoadGroundTruth(const std::string& data_dir) {
-    const std::string path = data_dir + "/" + GROUND_TRUTH_FILE;
+GroundTruth LoadGroundTruth(const std::string& data_dir, const Dataset& dataset = MXBAI) {
+    const std::string path = data_dir + "/" + dataset.ground_truth_file;
     std::ifstream file(path, std::ios::binary);
     char magic[4];
     ReadExactly(file, magic, sizeof(magic), path);
@@ -344,6 +365,161 @@ Result ReencodeAroundLeafCentroids(const Context& context, const IndexType& type
     return {seconds, Recall(SearchAll(*loaded.index, data), ground_truth.base, ground_truth.k)};
 }
 
+// DuckIR's layout of a table: one SAQ-4 fit on the first row group, shared by an index per row
+// group on the rows its rotation transformed, with PCA_LVQ8 centroids. Closed row groups code
+// their rows around their leaf centroids; the last one, open, keeps global codes. Built on the
+// heap: the fit's buffers hold its allocator, the indexes its executor and pruner
+struct RowGroups {
+    skmeans::VanillaAllocator allocator;
+    std::unique_ptr<PDX::ParallelExecutor> executor;
+    PDX::SAQFit fit;
+    std::unique_ptr<PDX::ADSamplingPruner> pruner;
+    std::vector<float> transformed_rows;
+    std::vector<float> transformed_queries;
+    std::vector<std::unique_ptr<PDX::PDXIndexSAQ>> indexes;
+};
+
+std::unique_ptr<RowGroups> BuildRowGroups(
+    const Context& context,
+    const Dataset& dataset,
+    const std::vector<float>& data,
+    const bool codes_around_leaf_centroids
+) {
+    const size_t d = dataset.num_dimensions;
+    auto row_groups = std::make_unique<RowGroups>();
+    row_groups->executor = skmeans::MakeDefaultExecutor(context.n_threads);
+    row_groups->fit = PDX::SAQQuantizer::Fit(
+        data.data(),
+        ROW_GROUP_SIZE,
+        static_cast<uint32_t>(d),
+        4,
+        SEED,
+        *row_groups->executor,
+        row_groups->allocator
+    );
+    row_groups->pruner = std::make_unique<PDX::ADSamplingPruner>(
+        static_cast<uint32_t>(d), row_groups->fit.rotation.get(), static_cast<uint32_t>(d)
+    );
+    row_groups->transformed_rows.resize(N_BASE * d);
+    row_groups->pruner->PreprocessEmbeddings(
+        data.data(), row_groups->transformed_rows.data(), N_BASE, row_groups->executor.get()
+    );
+    row_groups->transformed_queries.resize(N_QUERIES * d);
+    row_groups->pruner->PreprocessEmbeddings(
+        data.data() + (N_BASE + N_INSERT) * d,
+        row_groups->transformed_queries.data(),
+        N_QUERIES,
+        row_groups->executor.get()
+    );
+    for (size_t group = 0; group < NUM_ROW_GROUPS; ++group) {
+        const bool is_open = group + 1 == NUM_ROW_GROUPS;
+        PDX::PDXIndexConfig config = MakeConfig(context.n_threads);
+        config.num_dimensions = static_cast<uint32_t>(d);
+        config.num_clusters = static_cast<uint32_t>(ROW_GROUP_SIZE / ROW_GROUP_ROWS_PER_CLUSTER);
+        config.is_data_transformed = true;
+        config.expect_appends = is_open;
+        config.saq_bits_per_dimension = 4;
+        config.centroid_quantization = PDX::CentroidQuantization::PCA_LVQ8;
+        config.saq_codes_around_leaf_centroids = codes_around_leaf_centroids && !is_open;
+        config.executor = row_groups->executor.get();
+        auto index =
+            std::make_unique<PDX::PDXIndexSAQ>(config, *row_groups->pruner, row_groups->fit.model);
+        std::vector<size_t> row_ids(ROW_GROUP_SIZE);
+        std::iota(row_ids.begin(), row_ids.end(), group * ROW_GROUP_SIZE);
+        index->BuildIndex(
+            row_ids.data(),
+            row_groups->transformed_rows.data() + group * ROW_GROUP_SIZE * d,
+            ROW_GROUP_SIZE
+        );
+        row_groups->indexes.push_back(std::move(index));
+    }
+    return row_groups;
+}
+
+// As DuckIR searches a table: per query, the ranking and SAQ queries built once, then a cursor per
+// row group's index into one heap
+Results SearchRowGroups(const RowGroups& row_groups, const size_t d) {
+    Results results(N_QUERIES);
+    for (size_t q = 0; q < N_QUERIES; ++q) {
+        const float* query = row_groups.transformed_queries.data() + q * d;
+        const PDX::CentroidRankingQuery ranking_query(
+            query,
+            static_cast<uint32_t>(d),
+            PDX::CentroidQuantization::PCA_LVQ8,
+            row_groups.fit.model.rotated_mean.get()
+        );
+        const auto saq_query =
+            row_groups.indexes.front()->CreateSAQQuery(query, /*is_query_transformed=*/true);
+        PDX::TopKHeap top_k_heap;
+        for (const auto& index : row_groups.indexes) {
+            auto cursor = index->BeginIterativeSearch(
+                query,
+                K,
+                top_k_heap,
+                nullptr,
+                /*is_query_transformed=*/true,
+                /*clusters_access_order=*/nullptr,
+                &ranking_query,
+                /*sketch_query_table=*/nullptr,
+                saq_query.get()
+            );
+            cursor->Next(ROW_GROUP_N_PROBE);
+        }
+        results[q] = PDX::BuildResultSetFromHeap(K, top_k_heap.heap);
+    }
+    return results;
+}
+
+Result RowGroupsBuild(const Context& context, const Dataset& dataset) {
+    const std::vector<float> data = LoadData(context.data_dir, dataset);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir, dataset);
+    const auto start = Clock::now();
+    const auto row_groups =
+        BuildRowGroups(context, dataset, data, /*codes_around_leaf_centroids=*/true);
+    const double seconds = SecondsSince(start);
+    return {
+        seconds,
+        Recall(
+            SearchRowGroups(*row_groups, dataset.num_dimensions), ground_truth.base, ground_truth.k
+        )
+    };
+}
+
+Result RowGroupsSearch(
+    const Context& context,
+    const Dataset& dataset,
+    const bool codes_around_leaf_centroids
+) {
+    const std::vector<float> data = LoadData(context.data_dir, dataset);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir, dataset);
+    const auto row_groups = BuildRowGroups(context, dataset, data, codes_around_leaf_centroids);
+    const auto start = Clock::now();
+    const Results results = SearchRowGroups(*row_groups, dataset.num_dimensions);
+    const double seconds = SecondsSince(start);
+    return {seconds, Recall(results, ground_truth.base, ground_truth.k)};
+}
+
+// As DuckIR closes row groups: global codes re-encoded from the transformed rows
+Result RowGroupsReencode(const Context& context, const Dataset& dataset) {
+    const size_t d = dataset.num_dimensions;
+    const std::vector<float> data = LoadData(context.data_dir, dataset);
+    const GroundTruth ground_truth = LoadGroundTruth(context.data_dir, dataset);
+    const auto row_groups =
+        BuildRowGroups(context, dataset, data, /*codes_around_leaf_centroids=*/false);
+    const auto start = Clock::now();
+    for (size_t group = 0; group + 1 < NUM_ROW_GROUPS; ++group) {
+        std::vector<size_t> row_ids(ROW_GROUP_SIZE);
+        std::iota(row_ids.begin(), row_ids.end(), group * ROW_GROUP_SIZE);
+        row_groups->indexes[group]->ReencodeAroundLeafCentroids(
+            row_ids.data(),
+            row_groups->transformed_rows.data() + group * ROW_GROUP_SIZE * d,
+            ROW_GROUP_SIZE
+        );
+    }
+    const double seconds = SecondsSince(start);
+    return {seconds, Recall(SearchRowGroups(*row_groups, d), ground_truth.base, ground_truth.k)};
+}
+
 Result Rotation(const Context& context, const size_t d, const size_t n_repeats) {
     std::mt19937 rng(SEED);
     std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
@@ -442,6 +618,33 @@ std::vector<Benchmark> MakeBenchmarks() {
                                       return ReencodeAroundLeafCentroids(context, type);
                                   }});
         }
+    }
+    for (const Dataset& dataset : ROW_GROUP_DATASETS) {
+        const std::string name = dataset.name;
+        benchmarks.push_back(
+            {"row_groups_build/" + name,
+             "row_groups",
+             [&dataset](const Context& context) { return RowGroupsBuild(context, dataset); }}
+        );
+        benchmarks.push_back(
+            {"row_groups_search/" + name + "/leaf",
+             "row_groups",
+             [&dataset](const Context& context) {
+                 return RowGroupsSearch(context, dataset, /*codes_around_leaf_centroids=*/true);
+             }}
+        );
+        benchmarks.push_back(
+            {"row_groups_search/" + name + "/global",
+             "row_groups",
+             [&dataset](const Context& context) {
+                 return RowGroupsSearch(context, dataset, /*codes_around_leaf_centroids=*/false);
+             }}
+        );
+        benchmarks.push_back(
+            {"row_groups_reencode/" + name,
+             "row_groups",
+             [&dataset](const Context& context) { return RowGroupsReencode(context, dataset); }}
+        );
     }
     const std::pair<size_t, size_t> rotations[] = {
         {64, 128},
