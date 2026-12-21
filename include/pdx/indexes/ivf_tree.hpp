@@ -202,7 +202,8 @@ class PDXTreeIndex : public IPDXIndex {
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr
+        const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr,
+        const SAQQuery* /*saq_query*/ = nullptr
     ) const override {
         if (!passing_row_ids) {
             return std::make_unique<typename PDXearch<Q>::template IterativeSearch<false>>(
@@ -245,7 +246,8 @@ class PDXTreeIndex : public IPDXIndex {
         bool is_query_transformed = false,
         const ClustersAccessOrder* clusters_access_order = nullptr,
         const CentroidRankingQuery* ranking_query = nullptr,
-        const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr
+        const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr,
+        const SAQQuery* /*saq_query*/ = nullptr
     ) const override {
         return std::make_unique<typename PDXearch<Q>::template IterativeSearch<true>>(
             searcher->BeginFilteredIterativeSearch(

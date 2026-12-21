@@ -190,7 +190,8 @@ class FlatIndex : public IPDXIndex {
         bool is_query_transformed = false,
         const ClustersAccessOrder* /*clusters_access_order*/ = nullptr,
         const CentroidRankingQuery* /*ranking_query*/ = nullptr,
-        const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr
+        const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr,
+        const SAQQuery* /*saq_query*/ = nullptr
     ) const override {
         if (!passing_row_ids) {
             return std::make_unique<FlatSearcher::IterativeSearch>(searcher->BeginIterativeSearch(
@@ -232,7 +233,8 @@ class FlatIndex : public IPDXIndex {
         bool is_query_transformed = false,
         const ClustersAccessOrder* /*clusters_access_order*/ = nullptr,
         const CentroidRankingQuery* /*ranking_query*/ = nullptr,
-        const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr
+        const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr,
+        const SAQQuery* /*saq_query*/ = nullptr
     ) const override {
         auto positions = std::make_unique<std::vector<uint32_t>>();
         positions->reserve(evaluator.total_passing_tuples);

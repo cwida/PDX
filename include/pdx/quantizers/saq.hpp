@@ -733,7 +733,8 @@ class SAQQuery {
 
     // transformed_query: normalized if the index needs it, then rotated
     SAQQuery(const float* PDX_RESTRICT transformed_query, const SAQModel& model)
-        : codes(new int8_t[static_cast<size_t>(model.num_chunks) * SAQ_CHUNK_SIZE]()),
+        : num_dimensions(model.num_dimensions),
+          codes(new int8_t[static_cast<size_t>(model.num_chunks) * SAQ_CHUNK_SIZE]()),
           chunk_dot_scales(new float[model.num_chunks]),
           chunk_dot_offsets(new float[model.num_chunks]),
           chunk_squared_norms(new float[model.num_chunks]) {
@@ -770,6 +771,7 @@ class SAQQuery {
         }
     }
 
+    uint32_t GetNumDimensions() const { return num_dimensions; }
     const int8_t* GetCodesPtr() const { return codes.get(); }
     const float* GetChunkDotScalesPtr() const { return chunk_dot_scales.get(); }
     const float* GetChunkDotOffsetsPtr() const { return chunk_dot_offsets.get(); }
@@ -777,6 +779,7 @@ class SAQQuery {
     float GetResidualSquaredNorm() const { return residual_squared_norm; }
 
   private:
+    uint32_t num_dimensions;
     std::unique_ptr<int8_t[]> codes;
     std::unique_ptr<float[]> chunk_dot_scales;
     std::unique_ptr<float[]> chunk_dot_offsets;
