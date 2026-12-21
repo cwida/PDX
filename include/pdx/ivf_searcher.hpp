@@ -1410,33 +1410,42 @@ class PDXearch {
 
         // Rank (or copy) the clusters to probe, then drop in place the ones that cannot contribute
         search_cursor.queued_clusters.reset(new uint32_t[pdx_data.num_clusters]);
-        search_cursor.distances_to_centroids.reset(new float[pdx_data.num_clusters]);
+        if (!preset_clusters_access_order) {
+            search_cursor.distances_to_centroids.reset(new float[pdx_data.num_clusters]);
+        }
         size_t num_clusters_in_queue = pdx_data.num_clusters;
         // IVFTree path: Meso-clusters help determine access order to leaf clusters
         if (preset_clusters_access_order) {
             const std::vector<uint32_t>& preset_cluster_ids =
                 preset_clusters_access_order->cluster_ids;
-            if (preset_clusters_access_order->distances_to_centroids.size() !=
-                pdx_data.num_clusters) {
-                throw std::invalid_argument(
-                    "ClustersAccessOrder of " +
-                    std::to_string(preset_clusters_access_order->distances_to_centroids.size()) +
-                    " clusters, the index has " + std::to_string(pdx_data.num_clusters)
-                );
-            }
             num_clusters_in_queue = std::min(
-                preset_cluster_ids.size(), num_clusters_to_probe.value_or(preset_cluster_ids.size())
+                {preset_cluster_ids.size(),
+                 num_clusters_to_probe.value_or(preset_cluster_ids.size()),
+                 num_clusters_in_queue}
             );
             std::copy(
                 preset_cluster_ids.begin(),
                 preset_cluster_ids.begin() + static_cast<std::ptrdiff_t>(num_clusters_in_queue),
                 search_cursor.queued_clusters.get()
             );
-            std::copy(
-                preset_clusters_access_order->distances_to_centroids.begin(),
-                preset_clusters_access_order->distances_to_centroids.end(),
-                search_cursor.distances_to_centroids.get()
-            );
+            if constexpr (Q == SAQ) {
+                if (pdx_data.saq_codes_around_leaf_centroids) {
+                    const std::vector<float>& preset_distances =
+                        preset_clusters_access_order->distances_to_centroids;
+                    if (preset_distances.size() != pdx_data.num_clusters) {
+                        throw std::invalid_argument(
+                            "ClustersAccessOrder of " + std::to_string(preset_distances.size()) +
+                            " clusters, the index has " + std::to_string(pdx_data.num_clusters)
+                        );
+                    }
+                    search_cursor.distances_to_centroids.reset(new float[pdx_data.num_clusters]);
+                    std::copy(
+                        preset_distances.begin(),
+                        preset_distances.end(),
+                        search_cursor.distances_to_centroids.get()
+                    );
+                }
+            }
         } else if (num_clusters_to_probe) {
             num_clusters_in_queue = std::min(*num_clusters_to_probe, num_clusters_in_queue);
             GetClustersAccessOrderIVF(

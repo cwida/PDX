@@ -71,7 +71,8 @@ class CentroidRankingQuery {
     std::optional<PCALVQInt8Query> pca_lvq_int8_query;
 };
 
-// A query's clusters, nearest centroid first, and its distances to their centroids
+// A query's clusters, nearest centroid first (an index takes as many ids as it has clusters), and
+// its distances to their centroids by cluster id, which only SAQ codes around leaf centroids read
 struct ClustersAccessOrder {
     std::vector<uint32_t> cluster_ids;
     std::vector<float> distances_to_centroids;

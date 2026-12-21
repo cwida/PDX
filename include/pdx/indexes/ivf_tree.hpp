@@ -164,12 +164,8 @@ class PDXTreeIndex : public IPDXIndex {
 
             ClustersAccessOrder clusters_access_order;
             clusters_access_order.cluster_ids.resize(top_level_results.size());
-            clusters_access_order.distances_to_centroids.resize(GetNumClusters());
             for (size_t i = 0; i < top_level_results.size(); i++) {
-                const uint32_t cluster_id = top_level_results[i].index;
-                clusters_access_order.cluster_ids[i] = cluster_id;
-                clusters_access_order.distances_to_centroids[cluster_id] =
-                    top_level_results[i].distance;
+                clusters_access_order.cluster_ids[i] = top_level_results[i].index;
             }
             searcher->SetClusterAccessOrder(std::move(clusters_access_order));
         }
