@@ -1417,26 +1417,37 @@ class IVFUtils : public skmeans::AllocatorHolder {
     ) const {
         const size_t d = ivf.num_dimensions;
         const size_t values_per_embedding = ivf.GetValuesPerEmbedding();
-        executor.ParallelFor(ranges.size(), [&](size_t begin, size_t end, size_t /*worker*/) {
-            const SAQQuantizer saq_quantizer(d);
-            SAQEncodingScratch saq_scratch(d);
-            std::unique_ptr<pdx_data_t<SAQ>[]> encoded(new pdx_data_t<SAQ>[values_per_embedding]);
-            std::unique_ptr<float[]> decoded_leaf_centroid(new float[d]);
+        // Allocated before the first row is overwritten: a failure then leaves no codes mixed
+        const size_t num_workers = executor.NumWorkers();
+        std::vector<SAQEncodingScratch> saq_scratches;
+        saq_scratches.reserve(num_workers);
+        for (size_t worker = 0; worker < num_workers; ++worker) {
+            saq_scratches.emplace_back(d);
+        }
+        auto encoded_rows = skmeans::AllocateBuffer<pdx_data_t<SAQ>>(
+            GetAllocator(), num_workers * values_per_embedding
+        );
+        auto decoded_leaf_centroids =
+            skmeans::AllocateBuffer<float>(GetAllocator(), num_workers * d);
+        const SAQQuantizer saq_quantizer(d);
+        executor.ParallelFor(ranges.size(), [&](size_t begin, size_t end, size_t worker) {
+            pdx_data_t<SAQ>* encoded = encoded_rows.get() + worker * values_per_embedding;
+            float* decoded_leaf_centroid = decoded_leaf_centroids.get() + worker * d;
             for (size_t r = begin; r < end; r++) {
                 const ClusterAppendRange& range = ranges[r];
                 auto& cluster = ivf.clusters[range.cluster_id];
                 const float* leaf_centroid =
-                    ivf.centroids.GetF32CentroidPtr(range.cluster_id, decoded_leaf_centroid.get());
+                    ivf.centroids.GetF32CentroidPtr(range.cluster_id, decoded_leaf_centroid);
                 for (uint32_t j = 0; j < range.num_rows; j++) {
                     const uint32_t row = rows_by_cluster[range.first_row + j];
                     saq_quantizer.EncodeEmbedding(
                         embeddings + row * d,
                         ivf.saq_model,
-                        encoded.get(),
-                        saq_scratch,
+                        encoded,
+                        saq_scratches[worker],
                         leaf_centroid
                     );
-                    cluster.ReplaceEmbedding(positions[row], encoded.get());
+                    cluster.ReplaceEmbedding(positions[row], encoded);
                 }
             }
         });

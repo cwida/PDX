@@ -97,7 +97,9 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     // Merges the clusters that logical deletes left underfull, as a Delete would have.
     virtual void CheckClustersHealth() {}
     // Codes every live row around its cluster's centroid; rows then never move. Takes each live
-    // row once, as BulkAppend takes rows, and checks them before changing anything.
+    // row once, as BulkAppend takes rows, and checks them before changing anything. If it throws,
+    // the index is as it was, unless recalibrating its pruning bound failed: its rows are then
+    // coded around the leaf centroids under the previous bound, until CalibratePruningBound.
     virtual void ReencodeAroundLeafCentroids(
         const size_t* /*row_ids*/,
         const float* /*embeddings*/,
