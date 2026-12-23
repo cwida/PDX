@@ -69,6 +69,12 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     virtual uint32_t GetNumDimensions() const = 0;
     virtual uint32_t GetNumClusters() const = 0;
     virtual size_t GetNumEmbeddings() const = 0;
+    // The live rows when the SAQ pruning bound was last calibrated (0: the index is not SAQ).
+    virtual size_t GetNumEmbeddingsAtCalibration() const { return 0; }
+    // The slots a scan of every cluster reads: live rows and tombstones.
+    virtual size_t GetNumUsedSlots() const {
+        throw std::logic_error("GetNumUsedSlots: not implemented for this index type");
+    }
     virtual uint32_t GetClusterSize(uint32_t cluster_id) const = 0;
     virtual std::vector<uint32_t> GetClusterRowIds(uint32_t cluster_id) const = 0;
     virtual size_t GetInMemorySizeInBytes() const = 0;
@@ -606,6 +612,22 @@ class PDXIndex : public IPDXIndex {
 
     size_t GetNumEmbeddings() const override {
         return static_cast<size_t>(index.total_num_embeddings);
+    }
+
+    size_t GetNumEmbeddingsAtCalibration() const override {
+        if constexpr (Q == SAQ) {
+            return static_cast<size_t>(index.num_embeddings_at_calibration);
+        } else {
+            return 0;
+        }
+    }
+
+    size_t GetNumUsedSlots() const override {
+        size_t num_used_slots = 0;
+        for (uint32_t c = 0; c < index.num_clusters; c++) {
+            num_used_slots += index.clusters[c].used_capacity;
+        }
+        return num_used_slots;
     }
 
     size_t GetNumVectorsAccessed() const {

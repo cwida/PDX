@@ -915,4 +915,37 @@ TEST(SAQLeafCentroidsTest, ReencodingTakesLiveRowsInAnyOrder) {
     EXPECT_EQ(reencoded_rows, built_rows);
 }
 
+// Deleted rows keep their slots until a save compacts them, and the rows at calibration stay
+TEST(SAQLeafCentroidsTest, UsedSlotsCountTombstonesUntilTheyAreCompacted) {
+    constexpr size_t d = TestUtils::MAX_D;
+    constexpr size_t live_row_id_step = 10;
+    const auto data = TestUtils::LoadTestData(d);
+    PDX::PDXIndexConfig config{
+        .num_dimensions = static_cast<uint32_t>(d),
+        .distance_metric = PDX::DistanceMetric::L2SQ,
+        .seed = TestUtils::SEED,
+        .normalize = true,
+        .sampling_fraction = 1.0f,
+        .hierarchical_indexing = true,
+        .saq_codes_around_leaf_centroids = true,
+    };
+    PDX::PDXIndexSAQ index(config);
+    index.BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+    EXPECT_EQ(index.GetNumEmbeddingsAtCalibration(), TestUtils::N_TRAIN);
+    EXPECT_EQ(index.GetNumUsedSlots(), TestUtils::N_TRAIN);
+
+    for (size_t row_id = 0; row_id < TestUtils::N_TRAIN; ++row_id) {
+        if (row_id % live_row_id_step != 0) {
+            index.Delete(row_id, /*logical_only=*/true);
+        }
+    }
+    EXPECT_EQ(index.GetNumEmbeddingsAtCalibration(), TestUtils::N_TRAIN);
+    EXPECT_EQ(index.GetNumUsedSlots(), TestUtils::N_TRAIN);
+
+    std::stringstream stream;
+    index.SaveToStream(stream);
+    EXPECT_EQ(index.GetNumEmbeddingsAtCalibration(), TestUtils::N_TRAIN);
+    EXPECT_EQ(index.GetNumUsedSlots(), index.GetNumEmbeddings());
+}
+
 } // namespace
