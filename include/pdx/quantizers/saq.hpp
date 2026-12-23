@@ -222,7 +222,7 @@ class SAQQuantizer : public Quantizer {
             basis.col(j) = solver.eigenvectors().col(d - 1 - j);
         }
 
-        PlanSegments(eigenvalues.get(), bits_per_dimension, ComputeWidthKappas(executor), model);
+        PlanSegments(eigenvalues.get(), bits_per_dimension, executor, model);
         model.ComputeChunks();
         ComputeSegmentScales(model, seed);
 
@@ -606,7 +606,7 @@ class SAQQuantizer : public Quantizer {
     static void PlanSegments(
         const double* eigenvalues,
         uint32_t bits_per_dimension,
-        const std::array<double, SAQ_MAX_CODE_WIDTH + 1>& kappas,
+        ParallelExecutor& executor,
         SAQModel& model
     ) {
         const uint32_t d = model.num_dimensions;
@@ -616,6 +616,9 @@ class SAQQuantizer : public Quantizer {
             model.segments[0] = {0, d, bits_per_dimension, 0.0f};
             return;
         }
+        // They depend on no input: computed once per process
+        static const std::array<double, SAQ_MAX_CODE_WIDTH + 1> kappas =
+            ComputeWidthKappas(executor);
         const size_t num_cuts = (d + SAQ_CHUNK_SIZE - 1) / SAQ_CHUNK_SIZE + 1;
         std::unique_ptr<uint32_t[]> cuts(new uint32_t[num_cuts]);
         for (size_t cut_idx = 0; cut_idx + 1 < num_cuts; ++cut_idx) {

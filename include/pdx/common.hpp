@@ -132,7 +132,7 @@ static constexpr size_t SAQ_SCAN_PADDING = 16;
 // The SAQ pruning bound's calibration: rows of the index as queries, each against its nearest
 // neighbours by estimate in its nearest clusters
 static constexpr size_t SAQ_CALIBRATION_QUERIES = 1000;
-static constexpr uint32_t SAQ_CALIBRATION_CLUSTERS = 16;
+static constexpr uint32_t SAQ_CALIBRATION_CLUSTERS = 8;
 static constexpr size_t SAQ_CALIBRATION_NEIGHBORS = 20;
 static constexpr double SAQ_RECALIBRATION_GROWTH_FACTOR = 1.25;
 // Filtered SAQ scans by the fraction of a cluster's rows that pass: below the first, the start runs

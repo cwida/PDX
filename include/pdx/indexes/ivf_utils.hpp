@@ -987,6 +987,11 @@ class IVFUtils : public skmeans::AllocatorHolder {
         const SAQModel& model = index.saq_model;
         const uint32_t d = index.num_dimensions;
         const uint32_t num_chunks = model.num_chunks;
+        // A single chunk prunes at the k-th distance itself: there is no cutoff to calibrate
+        if (num_chunks == 1) {
+            index.saq_chunk_epsilons[0] = 0.0f;
+            return;
+        }
         const float missing_ratio = std::numeric_limits<float>::quiet_NaN();
         // One slot per pseudo-query and neighbour in every chunk but the last
         const size_t ratios_per_chunk = num_pseudo_queries * SAQ_CALIBRATION_NEIGHBORS;
@@ -997,6 +1002,9 @@ class IVFUtils : public skmeans::AllocatorHolder {
         const SAQQuantizer quantizer(d);
         const uint32_t num_nearest_clusters =
             std::min(SAQ_CALIBRATION_CLUSTERS, index.num_clusters);
+        // With one cutoff, eps is the quantile of the odd pseudo-queries' ratios alone
+        // (CalibrateChunkEpsilonsJointly): the even ones are not computed
+        const bool skips_scale_queries = num_chunks == 2 && num_pseudo_queries > 1;
         executor.ParallelFor(num_pseudo_queries, [&](size_t begin, size_t end, size_t) {
             auto estimates = skmeans::AllocateBuffer<float>(
                 GetAllocator(), index.max_cluster_capacity + SAQ_SCAN_PADDING
@@ -1012,6 +1020,9 @@ class IVFUtils : public skmeans::AllocatorHolder {
             std::unique_ptr<float[]> decoded(new float[d]);
             std::unique_ptr<float[]> chunk_dots(new float[num_chunks]);
             for (size_t query_idx = begin; query_idx < end; ++query_idx) {
+                if (skips_scale_queries && query_idx % 2 == 0) {
+                    continue;
+                }
                 const float* pseudo_query = pseudo_queries + query_idx * d;
                 const SAQQuery query(pseudo_query, model);
                 for (uint32_t j = 0; j < d; ++j) {
@@ -1147,10 +1158,14 @@ class IVFUtils : public skmeans::AllocatorHolder {
             if (num_finite == 0) {
                 return std::numeric_limits<float>::quiet_NaN();
             }
-            std::sort(values, values_end);
             const double rank = (1.0 - significance) * static_cast<double>(num_finite - 1);
             const auto lower = static_cast<size_t>(rank);
             const size_t upper = std::min(lower + 1, num_finite - 1);
+            // Only the two order statistics around the rank are placed, not the whole order
+            std::nth_element(values, values + lower, values_end);
+            if (upper != lower) {
+                std::iter_swap(values + upper, std::min_element(values + upper, values_end));
+            }
             return static_cast<float>(
                 values[lower] +
                 (values[upper] - values[lower]) * (rank - static_cast<double>(lower))
@@ -1162,6 +1177,19 @@ class IVFUtils : public skmeans::AllocatorHolder {
             return !splits_pseudo_queries || (pair / pairs_per_query) % 2 == 0;
         };
         auto values = skmeans::AllocateBuffer<float>(GetAllocator(), num_pairs);
+        // With one cutoff, a positive scale cancels: eps is the multiplier's quantile over the odd
+        // pseudo-queries' ratios, the only ones CalibrateSAQPruningBound computes then
+        if (num_cutoffs == 1) {
+            size_t num_values = 0;
+            for (size_t pair = 0; pair < num_pairs; ++pair) {
+                if (!splits_pseudo_queries || !is_scale_pair(pair)) {
+                    values[num_values++] = ratios[pair];
+                }
+            }
+            const float epsilon = quantile(values.get(), num_values);
+            epsilons[0] = std::isnan(epsilon) ? 0.0f : epsilon;
+            return;
+        }
         for (uint32_t cutoff = 0; cutoff < num_cutoffs; ++cutoff) {
             const float* cutoff_ratios = ratios + static_cast<size_t>(cutoff) * num_pairs;
             size_t num_values = 0;

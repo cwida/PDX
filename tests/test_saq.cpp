@@ -678,6 +678,100 @@ TEST(SAQPruningBoundTest, JointEpsilonsBoundTheChanceOfExceedingAnyCutoff) {
     EXPECT_NEAR(exceeding_share(true), significance, JOINT_SIGNIFICANCE_TOLERANCE);
 }
 
+static constexpr float ONE_CUTOFF_RELATIVE_TOLERANCE = 1e-5f;
+
+// With one cutoff, eps is the joint calibration's (its scale cancels), from the odd pseudo-queries
+// alone: the even ones' ratios are not read
+TEST(SAQPruningBoundTest, OneCutoffTakesTheOddPseudoQueriesQuantile) {
+    constexpr size_t num_pseudo_queries = 1000;
+    constexpr size_t pairs_per_query = 20;
+    constexpr size_t num_pairs = num_pseudo_queries * pairs_per_query;
+    constexpr double significance = 0.01;
+    skmeans::SerialExecutor executor;
+    const PDX::IVFUtils ivf_utils(executor);
+    std::mt19937 generator(TestUtils::SEED);
+    std::normal_distribution<float> normal(1.0f, 0.5f);
+    std::vector<float> ratios(num_pairs);
+    for (float& ratio : ratios) {
+        ratio = normal(generator);
+    }
+    const auto quantile = [&](std::vector<float> values) {
+        std::sort(values.begin(), values.end());
+        const double rank = (1.0 - significance) * static_cast<double>(values.size() - 1);
+        const auto lower = static_cast<size_t>(rank);
+        const size_t upper = std::min(lower + 1, values.size() - 1);
+        return values[lower] + (values[upper] - values[lower]) *
+                                   static_cast<float>(rank - static_cast<double>(lower));
+    };
+    const auto is_even = [&](size_t pair) { return (pair / pairs_per_query) % 2 == 0; };
+    std::vector<float> even_ratios;
+    std::vector<float> odd_ratios;
+    for (size_t pair = 0; pair < num_pairs; ++pair) {
+        (is_even(pair) ? even_ratios : odd_ratios).push_back(ratios[pair]);
+    }
+    const float scale = quantile(even_ratios);
+    std::vector<float> scaled_odd_ratios;
+    scaled_odd_ratios.reserve(odd_ratios.size());
+    for (float ratio : odd_ratios) {
+        scaled_odd_ratios.push_back(ratio / scale);
+    }
+    const float joint_epsilon = scale * quantile(scaled_odd_ratios);
+
+    float epsilon = 0.0f;
+    ivf_utils.CalibrateChunkEpsilonsJointly(
+        ratios.data(), num_pairs, pairs_per_query, 1, significance, &epsilon
+    );
+    EXPECT_NEAR(epsilon, joint_epsilon, ONE_CUTOFF_RELATIVE_TOLERANCE * joint_epsilon);
+
+    for (size_t pair = 0; pair < num_pairs; ++pair) {
+        if (is_even(pair)) {
+            ratios[pair] = std::numeric_limits<float>::max();
+        }
+    }
+    float epsilon_without_even = 0.0f;
+    ivf_utils.CalibrateChunkEpsilonsJointly(
+        ratios.data(), num_pairs, pairs_per_query, 1, significance, &epsilon_without_even
+    );
+    EXPECT_EQ(epsilon_without_even, epsilon);
+}
+
+// One chunk leaves no cutoff to calibrate, two leave one: both keep the recall of a bound that
+// barely prunes
+TEST(SAQPruningBoundTest, OneAndTwoChunkIndexesKeepRecall) {
+    for (const size_t d : {size_t{PDX::SAQ_CHUNK_SIZE}, size_t{2} * PDX::SAQ_CHUNK_SIZE}) {
+        const auto data = TestUtils::LoadTestData(d);
+        const auto gt = TestUtils::ComputeBruteForceKNN(
+            data.train.data(),
+            data.queries.data(),
+            TestUtils::N_TRAIN,
+            TestUtils::N_QUERIES,
+            d,
+            TestUtils::KNN
+        );
+        const auto recall_at = [&](float significance) {
+            PDX::PDXIndexConfig config{
+                .num_dimensions = static_cast<uint32_t>(d),
+                .distance_metric = PDX::DistanceMetric::L2SQ,
+                .seed = TestUtils::SEED,
+                .normalize = true,
+                .sampling_fraction = 1.0f,
+                .hierarchical_indexing = true,
+            };
+            config.saq_pruning_significance = significance;
+            PDX::PDXIndexSAQ index(config);
+            index.BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+            if (d == PDX::SAQ_CHUNK_SIZE) {
+                EXPECT_EQ(index.GetSearcher().pdx_data.saq_chunk_epsilons[0], 0.0f);
+            }
+            index.SetNProbe(PRUNING_TEST_N_PROBE);
+            return TestUtils::ComputeAverageRecall(
+                index, data.queries.data(), TestUtils::N_QUERIES, d, TestUtils::KNN, gt
+            );
+        };
+        EXPECT_GE(recall_at(0.01f), recall_at(1e-6f) - PRUNING_RECALL_TOLERANCE) << "d = " << d;
+    }
+}
+
 // Re-encoding a global index around its leaf centroids gives the rows and results of an index
 // built with codes around them
 TEST(SAQLeafCentroidsTest, ReencodingMatchesABuildAroundLeafCentroids) {
