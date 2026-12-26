@@ -76,14 +76,24 @@ struct SAQModel {
 
     SAQModel& operator=(const SAQModel& other) { return *this = SAQModel(other); }
 
-    // Byte offsets in an encoded embedding. In a cluster, each part is a section of stride slots
-    // that starts at stride times its offset here
-    size_t GetAdditiveFactorOffset() const { return chunk_record_offsets[num_chunks]; }
-    size_t GetRescalesOffset() const { return GetAdditiveFactorOffset() + sizeof(float); }
+    // Of the first num_stored_chunks chunks (all when 0): the segments whose rescales they need
+    uint32_t GetNumSegments(uint32_t num_stored_chunks = 0) const {
+        return num_stored_chunks == 0 ? num_segments : chunk_segments[num_stored_chunks - 1] + 1;
+    }
+
+    // Byte offsets in an encoded embedding of the first num_stored_chunks chunks (all when 0). In
+    // a cluster, each part is a section of stride slots that starts at stride times its offset here
+    size_t GetAdditiveFactorOffset(uint32_t num_stored_chunks = 0) const {
+        return chunk_record_offsets[num_stored_chunks == 0 ? num_chunks : num_stored_chunks];
+    }
+    size_t GetRescalesOffset(uint32_t num_stored_chunks = 0) const {
+        return GetAdditiveFactorOffset(num_stored_chunks) + sizeof(float);
+    }
 
     // The chunks' records, then the additive factor in fp32 and the segments' rescales in fp16
-    size_t GetEncodedEmbeddingSize() const {
-        return GetRescalesOffset() + sizeof(uint16_t) * num_segments;
+    size_t GetEncodedEmbeddingSize(uint32_t num_stored_chunks = 0) const {
+        return GetRescalesOffset(num_stored_chunks) +
+               sizeof(uint16_t) * GetNumSegments(num_stored_chunks);
     }
 
     // An 8-bit head chunk is kept in the PDX U8 layout for the head kernels; at any other width it
@@ -781,6 +791,21 @@ class SAQQuery {
     const float* GetChunkSquaredNormsPtr() const { return chunk_squared_norms.get(); }
     float GetResidualSquaredNorm() const { return residual_squared_norm; }
 
+    // The query in the rotation of the rows IClusterSource::FetchRows returns, normalized if the
+    // index is: needed when the index stores a prefix of its chunks (IVF::stored_saq_chunks)
+    void SetFetchedRowsQuery(std::unique_ptr<float[]> query) {
+        fetched_rows_query = std::move(query);
+        fetched_rows_query_sum = 0.0f;
+        fetched_rows_query_squared_norm = 0.0f;
+        for (uint32_t i = 0; i < num_dimensions; ++i) {
+            fetched_rows_query_sum += fetched_rows_query[i];
+            fetched_rows_query_squared_norm += fetched_rows_query[i] * fetched_rows_query[i];
+        }
+    }
+    const float* GetFetchedRowsQuery() const { return fetched_rows_query.get(); }
+    float GetFetchedRowsQuerySum() const { return fetched_rows_query_sum; }
+    float GetFetchedRowsQuerySquaredNorm() const { return fetched_rows_query_squared_norm; }
+
   private:
     uint32_t num_dimensions;
     std::unique_ptr<int8_t[]> codes;
@@ -788,6 +813,9 @@ class SAQQuery {
     std::unique_ptr<float[]> chunk_dot_offsets;
     std::unique_ptr<float[]> chunk_squared_norms;
     float residual_squared_norm = 0.0f;
+    std::unique_ptr<float[]> fetched_rows_query;
+    float fetched_rows_query_sum = 0.0f;
+    float fetched_rows_query_squared_norm = 0.0f;
 };
 
 // Every vector's estimate starts at its additive factor plus query_squared_distance, the query's
