@@ -117,12 +117,16 @@ static constexpr size_t FLAT_SEARCHER_BULK_SEARCH_SIZE_THRESHOLD = 512;
 
 static constexpr uint32_t SAQ_MIN_BITS_PER_DIMENSION = 3;
 static constexpr uint32_t SAQ_MAX_BITS_PER_DIMENSION = 4;
-// Below SAQ_MIN_BITS_PER_DIMENSION the plan codes a prefix of the chunks at one of the
-// SAQ_PREFIX_CODE_WIDTHS and stores none of the rest: a search ranks what survives the prefix on
-// the rows of an IRowSource
-static constexpr uint32_t SAQ_MIN_PREFIX_BITS_PER_DIMENSION = 1;
-static constexpr uint32_t SAQ_PREFIX_CODE_WIDTHS[] = {1, 2, 4};
+// Below SAQ_MIN_BITS_PER_DIMENSION, from SAQ_PREFIX_MIN_DIMENSIONS dimensions (a whole chunk per
+// share), the plan codes SAQ_PREFIX_CODE_WIDTHS bits on a 1/SAQ_PREFIX_SHARE_DIVISOR share of the
+// dimensions each and stores none of the rest: about 2.17 bits per dimension. A search ranks what
+// survives the prefix on the rows of an IRowSource. With fewer dimensions the plan stores all of
+// them at the bits asked
+static constexpr uint32_t SAQ_MIN_PREFIX_BITS_PER_DIMENSION = 2;
+static constexpr uint32_t SAQ_PREFIX_CODE_WIDTHS[] = {6, 4, 2, 1};
+static constexpr uint32_t SAQ_PREFIX_SHARE_DIVISOR = 6;
 static constexpr uint32_t SAQ_CHUNK_SIZE = H_DIM_SIZE;
+static constexpr uint32_t SAQ_PREFIX_MIN_DIMENSIONS = SAQ_PREFIX_SHARE_DIVISOR * SAQ_CHUNK_SIZE;
 static constexpr uint32_t SAQ_MIN_DIMENSIONS = SAQ_CHUNK_SIZE;
 // The declared bits per dimension budget the codes; a row's factors are on top. Below
 // SAQ_DP_PLAN_MIN_DIMENSIONS the plan is one segment at the declared bits (the DP's segments lose

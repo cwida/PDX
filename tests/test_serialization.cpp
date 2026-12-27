@@ -873,7 +873,8 @@ std::vector<PDX::KNNCandidate> SearchWithFetchedRows(
     return PDX::BuildResultSetFromHeap(TestUtils::KNN, top_k_heap.heap);
 }
 
-// Below 3 bits an SAQ index codes a prefix of its chunks and saves only that prefix: in memory and
+// At 2 bits an SAQ index codes 6, 4, 2 and 1 bits on a sixth of its dimensions each and saves only
+// that prefix: in memory and
 // paged, a search ranks what survives it on the row source's rows, at the recall of a 4-bit index
 TEST(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
     const size_t d = TestUtils::MAX_D;
@@ -912,7 +913,11 @@ TEST(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
     const PDX::SAQModel& model =
         dynamic_cast<PDX::PDXIndexSAQ&>(*index).GetSearcher().pdx_data.saq_model;
     ASSERT_TRUE(model.HasUnstoredChunks());
-    EXPECT_LE(model.chunk_record_offsets[model.num_stored_chunks], 2 * d / 8);
+    uint32_t prefix_code_bits = 0;
+    for (const uint32_t width : PDX::SAQ_PREFIX_CODE_WIDTHS) {
+        prefix_code_bits += width * (d / PDX::SAQ_PREFIX_SHARE_DIVISOR);
+    }
+    EXPECT_EQ(model.chunk_record_offsets[model.num_stored_chunks], prefix_code_bits / 8);
 
     // Without the query in the rows' rotation and a row source there is nothing to rank on
     EXPECT_THROW(index->Search(data.queries.data(), TestUtils::KNN), std::logic_error);

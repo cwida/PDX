@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace PDX {
 
@@ -242,8 +243,12 @@ class SAQQuantizer : public Quantizer {
             basis.col(j) = solver.eigenvectors().col(d - 1 - j);
         }
 
-        const uint32_t num_stored_chunks =
+        uint32_t num_stored_chunks = 0;
+        if (bits_per_dimension < SAQ_MIN_BITS_PER_DIMENSION && d >= SAQ_PREFIX_MIN_DIMENSIONS) {
+            num_stored_chunks = PlanStoredPrefix(model);
+        } else {
             PlanSegments(eigenvalues.get(), bits_per_dimension, executor, model);
+        }
         model.ComputeChunks();
         if (num_stored_chunks != 0) {
             model.num_stored_chunks = num_stored_chunks;
@@ -627,10 +632,7 @@ class SAQQuantizer : public Quantizer {
         return kappas;
     }
 
-    // Below SAQ_MIN_BITS_PER_DIMENSION, plans a stored prefix of the chunks at the
-    // SAQ_PREFIX_CODE_WIDTHS, where an unstored chunk loses all of its energy, and the rest as one
-    // 1-bit segment: returns the stored chunks then, else 0 (all)
-    static uint32_t PlanSegments(
+    static void PlanSegments(
         const double* eigenvalues,
         uint32_t bits_per_dimension,
         ParallelExecutor& executor,
@@ -641,9 +643,8 @@ class SAQQuantizer : public Quantizer {
             model.num_segments = 1;
             model.segments.reset(new SAQSegment[1]);
             model.segments[0] = {0, d, bits_per_dimension, 0.0f};
-            return 0;
+            return;
         }
-        const bool plans_stored_prefix = bits_per_dimension < SAQ_MIN_BITS_PER_DIMENSION;
         // They depend on no input: computed once per process
         static const std::array<double, SAQ_MAX_CODE_WIDTH + 1> kappas =
             ComputeWidthKappas(executor);
@@ -693,13 +694,6 @@ class SAQQuantizer : public Quantizer {
                     const double energy = cumulative_energy[cuts[j]] - cumulative_energy[cuts[i]];
                     for (int width = min_width; width <= static_cast<int>(SAQ_MAX_CODE_WIDTH);
                          ++width) {
-                        if (plans_stored_prefix && std::find(
-                                                       std::begin(SAQ_PREFIX_CODE_WIDTHS),
-                                                       std::end(SAQ_PREFIX_CODE_WIDTHS),
-                                                       static_cast<uint32_t>(width)
-                                                   ) == std::end(SAQ_PREFIX_CODE_WIDTHS)) {
-                            continue;
-                        }
                         // Distortion of the segment at this width, kappa * energy^2 / length; it
                         // costs its codes, in units of PLAN_BIT_UNIT bits
                         const double cost = kappas[width] * energy * energy / length;
@@ -721,42 +715,27 @@ class SAQQuantizer : public Quantizer {
                     }
                 }
             }
-            // The plan's last cut, its distortion and its units: the last cut of all, or with a
-            // stored prefix any cut, the chunks after it unstored
-            struct Plan {
-                double cost;
-                size_t last_cut;
-                int units;
-            };
-            Plan best_plan{infinity, num_cuts - 1, 0};
-            for (size_t j = plans_stored_prefix ? 1 : num_cuts - 1; j < num_cuts; ++j) {
-                const double unstored_length = d - cuts[j];
-                const double unstored_energy = cumulative_energy[d] - cumulative_energy[cuts[j]];
-                const double unstored_cost =
-                    unstored_length > 0 ? unstored_energy * unstored_energy / unstored_length : 0.0;
-                for (int u = 0; u <= max_units; ++u) {
-                    if (best[at(j, u)] + unstored_cost < best_plan.cost) {
-                        best_plan = {best[at(j, u)] + unstored_cost, j, u};
-                    }
+            std::pair<double, int> best_plan{infinity, 0};
+            for (int u = 0; u <= max_units; ++u) {
+                if (best[at(num_cuts - 1, u)] < best_plan.first) {
+                    best_plan = {best[at(num_cuts - 1, u)], u};
                 }
             }
             return best_plan;
         };
-        auto plan = find_plan(
-            /*use_pdx_u8_head=*/!plans_stored_prefix && d >= SAQ_PDX_U8_HEAD_MIN_DIMENSIONS
-        );
-        if (plan.cost == infinity) {
+        auto plan = find_plan(/*use_pdx_u8_head=*/d >= SAQ_PDX_U8_HEAD_MIN_DIMENSIONS);
+        if (plan.first == infinity) {
             plan = find_plan(/*use_pdx_u8_head=*/false);
         }
-        if (plan.cost == infinity) {
+        const auto [best_cost, best_units] = plan;
+        if (best_cost == infinity) {
             throw std::invalid_argument(
                 "No SAQ plan of " + std::to_string(d) + " dimensions fits " +
                 std::to_string(bits_per_dimension) + " bits per dimension: use more bits"
             );
         }
-        const bool has_unstored_chunks = plan.last_cut + 1 < num_cuts;
-        uint32_t num_segments = has_unstored_chunks ? 1 : 0;
-        for (int cut = static_cast<int>(plan.last_cut), units = plan.units; cut > 0;
+        uint32_t num_segments = 0;
+        for (int cut = static_cast<int>(num_cuts) - 1, units = best_units; cut > 0;
              ++num_segments) {
             const size_t cell = at(static_cast<size_t>(cut), units);
             cut = previous_cut[cell];
@@ -764,13 +743,9 @@ class SAQQuantizer : public Quantizer {
         }
         model.num_segments = num_segments;
         model.segments.reset(new SAQSegment[num_segments]);
-        if (has_unstored_chunks) {
-            model.segments[num_segments - 1] = {cuts[plan.last_cut], d, 1, 0.0f};
-        }
-        int cut = static_cast<int>(plan.last_cut);
-        int units = plan.units;
-        for (uint32_t segment_idx = num_segments - (has_unstored_chunks ? 1 : 0);
-             segment_idx-- > 0;) {
+        int cut = static_cast<int>(num_cuts) - 1;
+        int units = best_units;
+        for (uint32_t segment_idx = num_segments; segment_idx-- > 0;) {
             const size_t cell = at(static_cast<size_t>(cut), units);
             model.segments[segment_idx] = {
                 cuts[previous_cut[cell]],
@@ -781,7 +756,34 @@ class SAQQuantizer : public Quantizer {
             cut = previous_cut[cell];
             units = previous_units[cell];
         }
-        return has_unstored_chunks ? static_cast<uint32_t>(plan.last_cut) : 0;
+    }
+
+    // Below SAQ_MIN_BITS_PER_DIMENSION, from SAQ_PREFIX_MIN_DIMENSIONS: SAQ_PREFIX_CODE_WIDTHS bits
+    // on a sixth of the dimensions each, in whole chunks (the last width's share rounded up, the
+    // others' down), and the rest as one 1-bit segment that the index does not store. Returns the
+    // stored chunks, or 0 if the prefix covers every dimension.
+    static uint32_t PlanStoredPrefix(SAQModel& model) {
+        const uint32_t d = model.num_dimensions;
+        const uint32_t share = d / SAQ_PREFIX_SHARE_DIVISOR;
+        const size_t num_widths = std::size(SAQ_PREFIX_CODE_WIDTHS);
+        std::vector<SAQSegment> segments;
+        uint32_t start = 0;
+        for (size_t width_idx = 0; width_idx < num_widths && start < d; ++width_idx) {
+            const uint32_t length = width_idx + 1 == num_widths
+                                        ? AlignValue<uint32_t, SAQ_CHUNK_SIZE>(share)
+                                        : share / SAQ_CHUNK_SIZE * SAQ_CHUNK_SIZE;
+            const uint32_t end = std::min(d, start + length);
+            segments.push_back({start, end, SAQ_PREFIX_CODE_WIDTHS[width_idx], 0.0f});
+            start = end;
+        }
+        const bool has_unstored_chunks = start < d;
+        if (has_unstored_chunks) {
+            segments.push_back({start, d, 1, 0.0f});
+        }
+        model.num_segments = static_cast<uint32_t>(segments.size());
+        model.segments.reset(new SAQSegment[segments.size()]);
+        std::copy(segments.begin(), segments.end(), model.segments.get());
+        return has_unstored_chunks ? start / SAQ_CHUNK_SIZE : 0;
     }
 };
 

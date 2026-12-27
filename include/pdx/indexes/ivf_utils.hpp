@@ -42,8 +42,8 @@ struct PDXIndexConfig {
     bool expect_appends = true; // false: built clusters get one free slot (not serialized)
     CentroidQuantization centroid_quantization = CentroidQuantization::F32;
     ClusterStorageOrder cluster_storage_order = ClusterStorageOrder::NEAREST_CENTROID_CHAIN;
-    // Below SAQ_MIN_BITS_PER_DIMENSION: a stored prefix of the chunks, and searches need
-    // SetRowSource
+    // Below SAQ_MIN_BITS_PER_DIMENSION: a stored prefix of the chunks (SAQ_PREFIX_CODE_WIDTHS), and
+    // searches need SetRowSource
     uint32_t saq_bits_per_dimension = 3;
     float saq_pruning_significance = 0.01f;
     bool saq_codes_around_leaf_centroids = false;
