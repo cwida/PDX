@@ -715,10 +715,11 @@ class PDXearch {
         const LVQQuantizer<8> lvq(d);
         size_t n_fetched = 0;
         for (size_t i = 0; i < n_survivors; ++i) {
-            if (rows.present != nullptr && rows.present[i] == 0) {
+            const uint8_t* record = rows.records[i];
+            if (record == nullptr) {
                 continue;
             }
-            LVQParams params{rows.base[i], rows.step[i], rows.squared_norm[i]};
+            LVQParams params = LVQ8RecordHeader::Read(record).params;
             if (pdx_data.is_normalized && params.dequantized_squared_norm > 0) {
                 const float factor = 1.0f / std::sqrt(params.dequantized_squared_norm);
                 params.quantization_base *= factor;
@@ -730,7 +731,7 @@ class PDXearch {
                 query,
                 saq_query.GetFetchedRowsQuerySum(),
                 saq_query.GetFetchedRowsQuerySquaredNorm(),
-                rows.codes + i * d,
+                LVQ8RecordHeader::GetCodes(record),
                 params
             );
             n_fetched++;

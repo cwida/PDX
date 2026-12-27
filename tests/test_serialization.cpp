@@ -802,38 +802,24 @@ TEST(RotationSerialization, RoundTripRotatesIdentically) {
     }
 }
 
-// LVQ8 codes of the test rows, as DuckIR keeps them in the table, by row id
+// LVQ8 records of the test rows, as DuckIR keeps them in the table, by row id
 class LVQ8RowSource : public PDX::IRowSource {
   public:
     LVQ8RowSource(const float* rows, size_t num_rows, uint32_t d)
-        : d(d), codes(num_rows * d), base(num_rows), step(num_rows), squared_norm(num_rows) {
+        : record_size(PDX::LVQ8RecordHeader::GetRecordSizeInBytes(d)),
+          records(num_rows * record_size) {
         const PDX::LVQQuantizer<8> quantizer(d);
         for (size_t i = 0; i < num_rows; ++i) {
-            const PDX::LVQParams params = quantizer.QuantizeEmbedding(rows + i * d, &codes[i * d]);
-            base[i] = params.quantization_base;
-            step[i] = params.quantization_step;
-            squared_norm[i] = params.dequantized_squared_norm;
+            quantizer.QuantizeEmbeddingToRecord(rows + i * d, &records[i * record_size]);
         }
     }
 
     void FetchRows(const uint32_t* row_ids, size_t count, PDX::LVQ8Rows& out) override {
-        struct Rows {
-            std::vector<float> base, step, squared_norm;
-            std::vector<uint8_t> codes;
-        };
-        auto rows = std::make_shared<Rows>();
+        auto rows = std::make_shared<std::vector<const uint8_t*>>(count);
         for (size_t i = 0; i < count; ++i) {
-            rows->base.push_back(base[row_ids[i]]);
-            rows->step.push_back(step[row_ids[i]]);
-            rows->squared_norm.push_back(squared_norm[row_ids[i]]);
-            rows->codes.insert(
-                rows->codes.end(), &codes[row_ids[i] * d], &codes[row_ids[i] * d] + d
-            );
+            (*rows)[i] = &records[row_ids[i] * record_size];
         }
-        out.base = rows->base.data();
-        out.step = rows->step.data();
-        out.squared_norm = rows->squared_norm.data();
-        out.codes = rows->codes.data();
+        out.records = rows->data();
         out.keep_alive = rows;
         num_fetched.fetch_add(count);
     }
@@ -841,9 +827,8 @@ class LVQ8RowSource : public PDX::IRowSource {
     std::atomic<size_t> num_fetched{0};
 
   private:
-    uint32_t d;
-    std::vector<uint8_t> codes;
-    std::vector<float> base, step, squared_norm;
+    size_t record_size;
+    std::vector<uint8_t> records;
 };
 
 std::vector<PDX::KNNCandidate> SearchWithFetchedRows(

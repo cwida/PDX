@@ -17,24 +17,19 @@
 
 namespace PDX {
 
+// What IRowSource::FetchRows returns: the rows in the order asked for, records[i] the LVQ8 record
+// of row i (LVQ8RecordHeader), or null if the row is gone. keep_alive owns the records and the
+// array, if the source does not.
+struct LVQ8Rows {
+    const uint8_t* const* records = nullptr;
+    std::shared_ptr<void> keep_alive;
+};
+
 // Gives searches the bytes of the clusters an index holds no data for (LoadResidentDataFromStream):
 // Acquire returns them as SaveClusterData wrote them, valid until the matching Release. Called
 // concurrently by the searches. AcquireSketch returns a cluster's sketch batches as SaveToStream
 // wrote them (nullptr: none, the search scans the cluster), and IsClusterCached whether Acquire
 // would find the cluster's bytes already in memory (a hint).
-// What IRowSource::FetchRows returns: the rows as LVQ8, in the order asked for. Row i is
-// base[i] + step[i] * codes[i * num_dimensions + j], with squared_norm[i] its squared norm, unless
-// present is set and present[i] is 0 (the row is gone). keep_alive owns the arrays, if the source
-// does not.
-struct LVQ8Rows {
-    const float* base = nullptr;
-    const float* step = nullptr;
-    const float* squared_norm = nullptr;
-    const uint8_t* codes = nullptr;
-    const uint8_t* present = nullptr;
-    std::shared_ptr<void> keep_alive;
-};
-
 class IClusterSource {
   public:
     virtual ~IClusterSource() = default;
@@ -46,8 +41,8 @@ class IClusterSource {
 };
 
 // The rows of an SAQ index that stores a prefix of its chunks (SAQModel::HasUnstoredChunks): a
-// search ranks the rows that survive the prefix on them. FetchRows returns them as LVQ8 (one
-// LVQParams and num_dimensions codes per row, not normalized), in the rotation of the search's
+// search ranks the rows that survive the prefix on them. FetchRows returns their LVQ8 records (not
+// normalized), in the rotation of the search's
 // SAQQuery::GetFetchedRowsQuery; row_ids are as the index stores them. Called concurrently.
 class IRowSource {
   public:
