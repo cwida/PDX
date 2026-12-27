@@ -42,6 +42,8 @@ struct PDXIndexConfig {
     bool expect_appends = true; // false: built clusters get one free slot (not serialized)
     CentroidQuantization centroid_quantization = CentroidQuantization::F32;
     ClusterStorageOrder cluster_storage_order = ClusterStorageOrder::NEAREST_CENTROID_CHAIN;
+    // Below SAQ_MIN_BITS_PER_DIMENSION: a stored prefix of the chunks, and searches need
+    // SetRowSource
     uint32_t saq_bits_per_dimension = 3;
     float saq_pruning_significance = 0.01f;
     bool saq_codes_around_leaf_centroids = false;
@@ -125,11 +127,11 @@ struct PDXIndexConfig {
             );
         }
         ValidateMaxClusterSize(max_cluster_size);
-        if (saq_bits_per_dimension < SAQ_MIN_BITS_PER_DIMENSION ||
+        if (saq_bits_per_dimension < SAQ_MIN_PREFIX_BITS_PER_DIMENSION ||
             saq_bits_per_dimension > SAQ_MAX_BITS_PER_DIMENSION) {
             throw std::invalid_argument(
                 "saq_bits_per_dimension must be between " +
-                std::to_string(SAQ_MIN_BITS_PER_DIMENSION) + " and " +
+                std::to_string(SAQ_MIN_PREFIX_BITS_PER_DIMENSION) + " and " +
                 std::to_string(SAQ_MAX_BITS_PER_DIMENSION) + ", got " +
                 std::to_string(saq_bits_per_dimension)
             );

@@ -2,8 +2,9 @@
 
 PDX is a C++17 library, with Python bindings, for IVF vector search over the PDX layout: each cluster
 stores its vectors dimension by dimension, so a search can drop a candidate after reading a few of its dimensions.
-Callers pass `float32`; an index stores `F32`, `U8` (8-bit scalar) or `SAQ` (3 or 4 bits per dimension). DuckIR, the
-main consumer, keeps one index per DuckDB row group on one shared rotation: API and stream changes reach it.
+Callers pass `float32`; an index stores `F32`, `U8` (8-bit scalar) or `SAQ` (1 to 4 bits per dimension; below 3
+it stores a prefix of the dimensions and ranks survivors on rows an `IRowSource` fetches). DuckIR, the main consumer, keeps one index per DuckDB row group on one shared rotation: API and
+stream changes reach it.
 
 - Using PDX from C++ or Python, the layout's idea: README.md and the paper (https://arxiv.org/html/2503.04422).
 - Toolchains, CMake knobs, BLAS: INSTALL.md. Benchmarks and their datasets: BENCHMARKING.md, examples/README.md.

@@ -90,6 +90,7 @@ class PDXearch {
     Pruner& pruner;
     index_t& pdx_data;
     IClusterSource* cluster_source = nullptr;
+    IRowSource* row_source = nullptr;
 
     PDXearch(index_t& data_index, Pruner& pruner)
         : quantizer(data_index.num_dimensions), pruner(pruner), pdx_data(data_index) {}
@@ -688,10 +689,9 @@ class PDXearch {
     }
 
     // An index that stores a prefix of its SAQ chunks: replaces the estimates of the n_survivors
-    // rows at pruning_positions with their distances on the rows the cluster source fetches, and
-    // drops the rows it no longer has. Returns the survivors left.
+    // rows at pruning_positions with their distances on the rows the row source fetches, and drops
+    // the rows it no longer has. Returns the survivors left.
     size_t FetchSurvivorDistances(
-        uint32_t cluster_id,
         const uint32_t* vector_indices,
         uint32_t* pruning_positions,
         distance_t* pruning_distances,
@@ -699,9 +699,10 @@ class PDXearch {
         const SAQQuery& saq_query
     ) {
         const float* query = saq_query.GetFetchedRowsQuery();
-        if (query == nullptr) {
+        if (query == nullptr || row_source == nullptr) {
             throw std::logic_error(
-                "SAQQuery::SetFetchedRowsQuery: needed by an index that stores a prefix"
+                "An index that stores a prefix of its SAQ chunks needs a row source and "
+                "SAQQuery::SetFetchedRowsQuery"
             );
         }
         std::vector<uint32_t> row_ids(n_survivors);
@@ -709,7 +710,7 @@ class PDXearch {
             row_ids[i] = vector_indices[pruning_positions[i]];
         }
         LVQ8Rows rows;
-        cluster_source->FetchRows(cluster_id, row_ids.data(), n_survivors, rows);
+        row_source->FetchRows(row_ids.data(), n_survivors, rows);
         const uint32_t d = pdx_data.num_dimensions;
         const LVQQuantizer<8> lvq(d);
         size_t n_fetched = 0;
@@ -755,26 +756,28 @@ class PDXearch {
         const tombstones_t& tombstones,
         const uint8_t* selection_vector = nullptr,
         uint32_t passing_tuples = 0,
-        uint32_t cluster_id = 0
+        bool data_holds_unstored_chunks = true
     ) {
         if (n_vectors == 0) {
             return;
         }
         const SAQModel& model = pdx_data.saq_model;
-        // A prefix of the chunks (IVF::stored_saq_chunks): its factors follow it, and the rows that
-        // survive it are ranked on the rows the cluster source fetches
-        const uint32_t stored_chunks =
-            pdx_data.StoresSAQPrefix() ? pdx_data.stored_saq_chunks : model.num_chunks;
+        // Of an index that stores a prefix of the chunks, the rows that survive it are ranked on
+        // the rows the row source fetches. A cluster in memory also holds the other chunks, before
+        // the factors.
+        const uint32_t stored_chunks = model.num_stored_chunks;
+        const uint32_t chunks_in_data =
+            data_holds_unstored_chunks ? model.num_chunks : stored_chunks;
         const float kth_distance = top_k_heap.kth_distance.load(std::memory_order_relaxed);
         const auto chunk_threshold = [&](uint32_t chunk_idx) {
             return chunk_idx + 1 == model.num_chunks ? kth_distance
                                                      : kth_distance + chunk_margins[chunk_idx];
         };
         const auto* additive_factors = reinterpret_cast<const float*>(
-            data + buffer_stride * model.GetAdditiveFactorOffset(pdx_data.stored_saq_chunks)
+            data + buffer_stride * model.GetAdditiveFactorOffset(chunks_in_data)
         );
         const auto* rescales = reinterpret_cast<const uint16_t*>(
-            data + buffer_stride * model.GetRescalesOffset(pdx_data.stored_saq_chunks)
+            data + buffer_stride * model.GetRescalesOffset(chunks_in_data)
         );
         const int8_t* query_codes = saq_query.GetCodesPtr();
         const float* dot_scales = saq_query.GetChunkDotScalesPtr();
@@ -905,12 +908,7 @@ class PDXearch {
                 const size_t n_first = std::min<size_t>(k, n_survivors);
                 MoveSmallestFirst(pruning_positions, pruning_distances, n_survivors, n_first);
                 const size_t n_fetched = FetchSurvivorDistances(
-                    cluster_id,
-                    vector_indices,
-                    pruning_positions,
-                    pruning_distances,
-                    n_first,
-                    saq_query
+                    vector_indices, pruning_positions, pruning_distances, n_first, saq_query
                 );
                 merge_into_heap(pruning_positions, pruning_distances, n_fetched);
                 const float threshold = top_k_heap.kth_distance.load(std::memory_order_relaxed) +
@@ -926,12 +924,7 @@ class PDXearch {
                 n_survivors = n_left;
             }
             n_survivors = FetchSurvivorDistances(
-                cluster_id,
-                vector_indices,
-                pruning_positions,
-                pruning_distances,
-                n_survivors,
-                saq_query
+                vector_indices, pruning_positions, pruning_distances, n_survivors, saq_query
             );
         }
         merge_into_heap(pruning_positions, pruning_distances, n_survivors);
@@ -1181,7 +1174,7 @@ class PDXearch {
                 // +inf threshold of a heap that holds fewer than k
                 // (an index that stores a prefix of its chunks has no estimates over all of them)
                 const bool start_with_pruning_kernels =
-                    s.pdx_data.StoresSAQPrefix() ||
+                    s.pdx_data.saq_model.HasUnstoredChunks() ||
                     (FILTERED && static_cast<float>(passing_tuples) <
                                      SAQ_PRUNING_START_MAX_PASSING_FRACTION *
                                          static_cast<float>(cluster.used_capacity));
@@ -1223,7 +1216,7 @@ class PDXearch {
                         cluster.tombstones,
                         selection_vector,
                         passing_tuples,
-                        cluster_id
+                        /*data_holds_unstored_chunks=*/cluster.data != nullptr
                     );
                 }
             } else {

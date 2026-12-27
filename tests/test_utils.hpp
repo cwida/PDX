@@ -33,6 +33,9 @@ struct TestData {
 
 // The bits per dimension of an SAQ index type
 inline uint32_t GetSAQBitsPerDimension(const std::string& index_type) {
+    if (index_type == "pdx_saq2") {
+        return 2;
+    }
     return index_type == "pdx_saq3" ? 3 : 4;
 }
 
@@ -42,8 +45,8 @@ inline bool IsReencodedIndexType(const std::string& index_type) {
 }
 
 inline bool IsSAQIndexType(const std::string& index_type) {
-    return index_type == "pdx_saq3" || index_type == "pdx_saq4" || index_type == "pdx_saq4_leaf" ||
-           IsReencodedIndexType(index_type);
+    return index_type == "pdx_saq2" || index_type == "pdx_saq3" || index_type == "pdx_saq4" ||
+           index_type == "pdx_saq4_leaf" || IsReencodedIndexType(index_type);
 }
 
 // The SAQ settings of an SAQ index type

@@ -66,15 +66,9 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     }
     virtual uint64_t GetPagedDataSizeInBytes() const { return 0; }
     virtual bool HasCodesAroundLeafCentroids() const { return false; }
-    // SAQ: the next SaveToStream writes only the first num_chunks chunks of each cluster (0: all).
-    // A search of the loaded stream ranks what survives them on the rows IClusterSource::FetchRows
-    // returns.
-    virtual void SetSavedSAQChunks(uint32_t /*num_chunks*/) {
-        throw std::logic_error("SetSavedSAQChunks: not an SAQ index");
-    }
-    // The SAQ chunks the loaded stream holds when it holds fewer than all (0: all). Such an index
-    // is only paged.
-    virtual uint32_t GetStoredSAQChunks() const { return 0; }
+    // Where the searches of an SAQ index that stores a prefix of its chunks fetch the rows that
+    // survive it (not owned)
+    virtual void SetRowSource(IRowSource* /*row_source*/) {}
     virtual uint32_t GetNumDimensions() const = 0;
     virtual uint32_t GetNumClusters() const = 0;
     virtual size_t GetNumEmbeddings() const = 0;
@@ -451,15 +445,7 @@ class PDXIndex : public IPDXIndex {
         }
     }
 
-    uint32_t GetStoredSAQChunks() const override { return index.stored_saq_chunks; }
-
-    void SetSavedSAQChunks(uint32_t num_chunks) override {
-        if constexpr (Q == SAQ) {
-            index.saved_saq_chunks = num_chunks >= index.saq_model.num_chunks ? 0 : num_chunks;
-        } else {
-            IPDXIndex::SetSavedSAQChunks(num_chunks);
-        }
-    }
+    void SetRowSource(IRowSource* row_source) override { searcher->row_source = row_source; }
 
     std::vector<PDX::KNNCandidate> Search(const float* query_embedding, size_t knn) const override {
         return searcher->Search(query_embedding, knn);

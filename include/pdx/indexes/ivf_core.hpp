@@ -22,7 +22,7 @@ namespace PDX {
 // concurrently by the searches. AcquireSketch returns a cluster's sketch batches as SaveToStream
 // wrote them (nullptr: none, the search scans the cluster), and IsClusterCached whether Acquire
 // would find the cluster's bytes already in memory (a hint).
-// What IClusterSource::FetchRows returns: the rows as LVQ8, in the order asked for. Row i is
+// What IRowSource::FetchRows returns: the rows as LVQ8, in the order asked for. Row i is
 // base[i] + step[i] * codes[i * num_dimensions + j], with squared_norm[i] its squared norm, unless
 // present is set and present[i] is 0 (the row is gone). keep_alive owns the arrays, if the source
 // does not.
@@ -43,18 +43,16 @@ class IClusterSource {
     virtual bool IsClusterCached(uint32_t /*cluster_id*/) const { return false; }
     virtual const char* AcquireSketch(uint32_t /*cluster_id*/) { return nullptr; }
     virtual void ReleaseSketch(uint32_t /*cluster_id*/) {}
-    // For an SAQ index saved with fewer chunks than it has (SetSavedSAQChunks): the rows that are
-    // still candidates after the stored chunks, as LVQ8 (one LVQParams and num_dimensions codes per
-    // row, not normalized), in the rotation of the search's SAQQuery::GetFetchedRowsQuery. row_ids
-    // are as the cluster stores them. Called concurrently.
-    virtual void FetchRows(
-        uint32_t /*cluster_id*/,
-        const uint32_t* /*row_ids*/,
-        size_t /*count*/,
-        LVQ8Rows& /*out*/
-    ) {
-        throw std::logic_error("FetchRows: the cluster source cannot fetch rows");
-    }
+};
+
+// The rows of an SAQ index that stores a prefix of its chunks (SAQModel::HasUnstoredChunks): a
+// search ranks the rows that survive the prefix on them. FetchRows returns them as LVQ8 (one
+// LVQParams and num_dimensions codes per row, not normalized), in the rotation of the search's
+// SAQQuery::GetFetchedRowsQuery; row_ids are as the index stores them. Called concurrently.
+class IRowSource {
+  public:
+    virtual ~IRowSource() = default;
+    virtual void FetchRows(const uint32_t* row_ids, size_t count, LVQ8Rows& out) = 0;
 };
 
 template <Quantization Q>
@@ -140,12 +138,6 @@ class IVF : public skmeans::AllocatorHolder {
     }
 
     bool HasSketches() const { return sketch_mean != nullptr; }
-
-    // SAQ: the chunks the cluster data holds (0: all). saved_saq_chunks applies to the next save;
-    // stored_saq_chunks is what the loaded stream holds.
-    uint32_t saved_saq_chunks = 0;
-    uint32_t stored_saq_chunks = 0;
-    bool StoresSAQPrefix() const { return stored_saq_chunks != 0; }
 
     uint32_t GetSketchNumDimensions() const {
         if (!HasSketches()) {
@@ -330,29 +322,20 @@ class IVF : public skmeans::AllocatorHolder {
         }
     }
 
-    // num_stored_chunks: of an SAQ index, the chunks it saves (all when 0)
-    [[nodiscard]] uint64_t GetClusterDataSizeInBytes(
-        const uint32_t num_embeddings,
-        const uint32_t num_stored_chunks
-    ) const {
+    // As SaveToStream writes a cluster: SAQ with its stored chunks only
+    [[nodiscard]] uint64_t GetClusterDataSizeInBytes(const uint32_t num_embeddings) const {
         size_t values_per_embedding = GetValuesPerEmbedding();
         if constexpr (Q == Quantization::SAQ) {
-            values_per_embedding = saq_model.GetEncodedEmbeddingSize(num_stored_chunks);
+            values_per_embedding = saq_model.GetEncodedEmbeddingSize(saq_model.num_stored_chunks);
         }
         return static_cast<uint64_t>(num_embeddings) *
                (values_per_embedding * sizeof(data_t) + sizeof(uint32_t));
-    }
-    [[nodiscard]] uint64_t GetClusterDataSizeInBytes(const uint32_t num_embeddings) const {
-        return GetClusterDataSizeInBytes(num_embeddings, stored_saq_chunks);
     }
 
     [[nodiscard]] uint64_t GetPagedDataSizeInBytes() const {
         uint64_t size = 0;
         for (uint32_t cluster_id = 0; cluster_id < num_clusters; ++cluster_id) {
-            size += GetClusterDataSizeInBytes(
-                clusters[cluster_id].num_embeddings,
-                saved_saq_chunks != 0 ? saved_saq_chunks : stored_saq_chunks
-            );
+            size += GetClusterDataSizeInBytes(clusters[cluster_id].num_embeddings);
             if (HasSketches()) {
                 size += clusters[cluster_id].GetSavedSketchesSizeInBytes();
             }
@@ -375,7 +358,6 @@ class IVF : public skmeans::AllocatorHolder {
             );
             WriteValue(out, num_embeddings_at_calibration);
             WriteValue(out, static_cast<uint8_t>(saq_codes_around_leaf_centroids));
-            WriteValue(out, saved_saq_chunks);
         }
         WriteValue(out, static_cast<uint8_t>(HasSketches()));
         if (HasSketches()) {
@@ -392,8 +374,7 @@ class IVF : public skmeans::AllocatorHolder {
         for (size_t position = 0; position < num_clusters; ++position) {
             const uint32_t cluster_id = storage_order[position];
             cluster_data_offsets_to_save[cluster_id] = cluster_data_offset;
-            cluster_data_offset +=
-                GetClusterDataSizeInBytes(clusters[cluster_id].num_embeddings, saved_saq_chunks);
+            cluster_data_offset += GetClusterDataSizeInBytes(clusters[cluster_id].num_embeddings);
         }
         // The sketch section follows the cluster data, in the same storage order
         std::unique_ptr<uint64_t[]> cluster_sketch_offsets_to_save;
@@ -430,7 +411,15 @@ class IVF : public skmeans::AllocatorHolder {
                 reinterpret_cast<const char*>(cluster.indices.get()),
                 static_cast<std::streamsize>(sizeof(uint32_t) * cluster.num_embeddings)
             );
-            cluster.SavePDXData(out, saved_saq_chunks, saq_model.GetNumSegments(saved_saq_chunks));
+            if constexpr (Q == Quantization::SAQ) {
+                cluster.SavePDXData(
+                    out,
+                    saq_model.num_stored_chunks,
+                    saq_model.GetNumSegments(saq_model.num_stored_chunks)
+                );
+            } else {
+                cluster.SavePDXData(out);
+            }
         }
     }
 
@@ -457,7 +446,6 @@ class IVF : public skmeans::AllocatorHolder {
             reader.Read(saq_chunk_epsilons.get(), saq_model.num_chunks * sizeof(float));
             num_embeddings_at_calibration = ReadValue<uint64_t>(reader);
             saq_codes_around_leaf_centroids = ReadValue<uint8_t>(reader) != 0;
-            stored_saq_chunks = ReadValue<uint32_t>(reader);
         }
         const bool has_sketches = ReadValue<uint8_t>(reader) != 0;
         if (has_sketches) {
@@ -504,10 +492,12 @@ class IVF : public skmeans::AllocatorHolder {
     // Returns where it stopped, from the start of the cluster data.
     template <class Reader>
     uint64_t LoadClusterData(Reader& reader) {
-        if (StoresSAQPrefix()) {
-            throw std::runtime_error(
-                "A PDX index saved with a prefix of its SAQ chunks can only be paged"
-            );
+        if constexpr (Q == Quantization::SAQ) {
+            if (saq_model.HasUnstoredChunks()) {
+                throw std::runtime_error(
+                    "A PDX index that stores a prefix of its SAQ chunks can only be paged"
+                );
+            }
         }
         std::vector<uint32_t> clusters_in_stream_order(num_clusters);
         std::iota(clusters_in_stream_order.begin(), clusters_in_stream_order.end(), 0);
