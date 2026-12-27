@@ -5,6 +5,7 @@
 #include "pdx/quantizers/scalar.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 
 namespace PDX {
@@ -14,6 +15,33 @@ struct LVQParams {
     float quantization_step;
     float dequantized_squared_norm;
 };
+
+// An LVQ8 record keeps one embedding in num_dimensions + 16 bytes, as a table row can store it:
+// this header (its LVQParams and the sum of its codes), then its codes. The sum lets a dot product
+// of two LVQ8 embeddings run on their codes alone. Records hold native-endian values and need not
+// be aligned, so their headers are read and written by copy.
+struct LVQ8RecordHeader {
+    LVQParams params;
+    int32_t codes_sum;
+
+    static constexpr size_t GetRecordSizeInBytes(size_t num_dimensions) {
+        return sizeof(LVQ8RecordHeader) + num_dimensions;
+    }
+    static LVQ8RecordHeader Read(const uint8_t* record) {
+        LVQ8RecordHeader header;
+        std::memcpy(&header, record, sizeof(LVQ8RecordHeader));
+        return header;
+    }
+    void Write(uint8_t* record) const { std::memcpy(record, this, sizeof(LVQ8RecordHeader)); }
+    static const uint8_t* GetCodes(const uint8_t* record) {
+        return record + sizeof(LVQ8RecordHeader);
+    }
+    static uint8_t* GetCodes(uint8_t* record) { return record + sizeof(LVQ8RecordHeader); }
+};
+static_assert(
+    sizeof(LVQ8RecordHeader) == 16,
+    "LVQ8 records are stored: their layout must not change"
+);
 
 // A search query quantized to int8 for the LVQ centroid kernels: value ~ scale * code, with
 // scale = max |value| / 127. It holds two layouts, each zero-padded to whole
@@ -116,6 +144,20 @@ class LVQQuantizer : public Quantizer {
             );
         }
         return {lower, step, dequantized_squared_norm};
+    }
+
+    // Writes the embedding's LVQ8 record (see LVQ8RecordHeader)
+    void QuantizeEmbeddingToRecord(
+        const float* PDX_RESTRICT embedding,
+        uint8_t* PDX_RESTRICT record
+    ) const {
+        static_assert(BIT_WIDTH == 8, "LVQ8 records hold 8-bit codes");
+        uint8_t* codes = LVQ8RecordHeader::GetCodes(record);
+        LVQ8RecordHeader header{QuantizeEmbedding(embedding, codes), 0};
+        for (size_t i = 0; i < num_dimensions; ++i) {
+            header.codes_sum += codes[i];
+        }
+        header.Write(record);
     }
 
     void DequantizeEmbedding(

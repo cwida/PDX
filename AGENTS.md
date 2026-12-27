@@ -206,6 +206,8 @@ choice. Suggest an update when a rule here or a comment has gone stale.
 - The int8 kernels read whole `LVQ_INT8_QUERY_CHUNK_SIZE_IN_BYTES` chunks: the query is zero-padded and the centroids
   keep `trailing_padding_size` bytes after the last one, left uninitialized (they meet zeros).
 - A float centroid compared with decoded ones goes through `RoundTripThroughEncoding` first.
+- An LVQ8 record (`LVQ8RecordHeader`, then the codes) is how a table row stores an LVQ8 embedding: its layout is on
+  disk and must not change.
 - A new encoding: a case in `Centroids`' switches (`-Wswitch` lists them), a member of `CentroidRankingQuery`, an
   entry in `TestUtils::QUANTIZED_CENTROIDS`.
 

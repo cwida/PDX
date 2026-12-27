@@ -103,6 +103,27 @@ void ExpectConstantEmbeddingDequantizesExactly() {
     EXPECT_EQ(dequantized, embedding);
 }
 
+// An LVQ8 record holds what QuantizeEmbedding returns, the sum of the codes, and the codes, at any
+// alignment.
+TEST(LVQQuantizerTest, QuantizeEmbeddingToRecordWritesParamsSumAndCodes) {
+    std::vector<float> embedding(D);
+    for (size_t i = 0; i < D; ++i) {
+        embedding[i] = std::sin(static_cast<float>(i)) * 3.0f;
+    }
+    const PDX::LVQQuantizer<8> quantizer(D);
+    std::vector<uint8_t> codes(D);
+    const PDX::LVQParams params = quantizer.QuantizeEmbedding(embedding.data(), codes.data());
+    std::vector<uint8_t> buffer(PDX::LVQ8RecordHeader::GetRecordSizeInBytes(D) + 1);
+    uint8_t* record = buffer.data() + 1;
+    quantizer.QuantizeEmbeddingToRecord(embedding.data(), record);
+    const auto header = PDX::LVQ8RecordHeader::Read(record);
+    EXPECT_EQ(header.params.quantization_base, params.quantization_base);
+    EXPECT_EQ(header.params.quantization_step, params.quantization_step);
+    EXPECT_EQ(header.params.dequantized_squared_norm, params.dequantized_squared_norm);
+    EXPECT_EQ(header.codes_sum, std::accumulate(codes.begin(), codes.end(), 0));
+    EXPECT_TRUE(std::equal(codes.begin(), codes.end(), PDX::LVQ8RecordHeader::GetCodes(record)));
+}
+
 // ComputeL2SQ is the squared distance to the dequantized embedding, which is within half a step of
 // the embedding.
 TEST(LVQQuantizerTest, ComputeL2SQMatchesTheDequantizedEmbedding) {
