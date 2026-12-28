@@ -2,6 +2,7 @@
 
 #include "pdx/common.hpp"
 #include "pdx/distance_computers/base_computers.hpp"
+#include "pdx/quantizers/lvq.hpp"
 #include "pdx/quantizers/scalar.hpp"
 #include "pdx/utils.hpp"
 #include "superkmeans/common.h"
@@ -838,20 +839,13 @@ class SAQQuery {
     const float* GetChunkSquaredNormsPtr() const { return chunk_squared_norms.get(); }
     float GetResidualSquaredNorm() const { return residual_squared_norm; }
 
-    // The query in the rotation of the rows IRowSource::FetchRows gives, normalized if the index
-    // is: needed when the index stores a prefix of its chunks (SAQModel::HasUnstoredChunks)
-    void SetFetchedRowsQuery(std::unique_ptr<float[]> query) {
-        fetched_rows_query = std::move(query);
-        fetched_rows_query_sum = 0.0f;
-        fetched_rows_query_squared_norm = 0.0f;
-        for (uint32_t i = 0; i < num_dimensions; ++i) {
-            fetched_rows_query_sum += fetched_rows_query[i];
-            fetched_rows_query_squared_norm += fetched_rows_query[i] * fetched_rows_query[i];
-        }
+    // query: in the rotation of the rows IRowSource::FetchRows gives, normalized if the index is.
+    // Needed when the index stores a prefix of its chunks (SAQModel::HasUnstoredChunks): the
+    // fetched rows are ranked on it in int8
+    void SetFetchedRowsQuery(const float* query) {
+        fetched_rows_query = std::make_unique<LVQInt8Query>(query, num_dimensions);
     }
-    const float* GetFetchedRowsQuery() const { return fetched_rows_query.get(); }
-    float GetFetchedRowsQuerySum() const { return fetched_rows_query_sum; }
-    float GetFetchedRowsQuerySquaredNorm() const { return fetched_rows_query_squared_norm; }
+    const LVQInt8Query* GetFetchedRowsQuery() const { return fetched_rows_query.get(); }
 
   private:
     uint32_t num_dimensions;
@@ -860,9 +854,7 @@ class SAQQuery {
     std::unique_ptr<float[]> chunk_dot_offsets;
     std::unique_ptr<float[]> chunk_squared_norms;
     float residual_squared_norm = 0.0f;
-    std::unique_ptr<float[]> fetched_rows_query;
-    float fetched_rows_query_sum = 0.0f;
-    float fetched_rows_query_squared_norm = 0.0f;
+    std::unique_ptr<LVQInt8Query> fetched_rows_query;
 };
 
 // Every vector's estimate starts at its additive factor plus query_squared_distance, the query's

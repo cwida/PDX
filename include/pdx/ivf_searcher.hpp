@@ -698,7 +698,7 @@ class PDXearch {
         size_t n_survivors,
         const SAQQuery& saq_query
     ) {
-        const float* query = saq_query.GetFetchedRowsQuery();
+        const LVQInt8Query* query = saq_query.GetFetchedRowsQuery();
         if (query == nullptr || row_source == nullptr) {
             throw std::logic_error(
                 "An index that stores a prefix of its SAQ chunks needs a row source and "
@@ -709,7 +709,12 @@ class PDXearch {
         for (size_t i = 0; i < n_survivors; ++i) {
             row_ids[i] = vector_indices[pruning_positions[i]];
         }
-        const LVQQuantizer<8> lvq(pdx_data.num_dimensions);
+        const uint32_t d = pdx_data.num_dimensions;
+        const LVQQuantizer<8> lvq(d);
+        // The int8 kernel reads whole chunks of codes
+        std::vector<uint8_t> padded_codes(
+            query->GetPaddedCodesSize() == d ? 0 : query->GetPaddedCodesSize()
+        );
         // A row the source no longer holds keeps NaN
         for (size_t i = 0; i < n_survivors; ++i) {
             pruning_distances[i] = std::numeric_limits<distance_t>::quiet_NaN();
@@ -724,13 +729,11 @@ class PDXearch {
                     params.quantization_step *= factor;
                     params.dequantized_squared_norm = 1.0f;
                 }
-                pruning_distances[i] = lvq.ComputeL2SQ(
-                    query,
-                    saq_query.GetFetchedRowsQuerySum(),
-                    saq_query.GetFetchedRowsQuerySquaredNorm(),
-                    codes,
-                    params
-                );
+                if (!padded_codes.empty()) {
+                    std::memcpy(padded_codes.data(), codes, d);
+                    codes = padded_codes.data();
+                }
+                pruning_distances[i] = lvq.ComputeL2SQWithInt8Query(*query, codes, params);
             }
         );
         size_t n_fetched = 0;

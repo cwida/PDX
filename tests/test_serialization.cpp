@@ -802,24 +802,20 @@ TEST(RotationSerialization, RoundTripRotatesIdentically) {
     }
 }
 
-// LVQ8 records of the test rows, as DuckIR keeps them in the table, by row id
+// The test rows in LVQ8, as DuckIR keeps them in the table, by row id
 class LVQ8RowSource : public PDX::IRowSource {
   public:
     LVQ8RowSource(const float* rows, size_t num_rows, uint32_t d)
-        : record_size(PDX::LVQ8RecordHeader::GetRecordSizeInBytes(d)),
-          records(num_rows * record_size) {
+        : d(d), params(num_rows), codes(num_rows * d) {
         const PDX::LVQQuantizer<8> quantizer(d);
         for (size_t i = 0; i < num_rows; ++i) {
-            quantizer.QuantizeEmbeddingToRecord(rows + i * d, &records[i * record_size]);
+            params[i] = quantizer.QuantizeEmbedding(rows + i * d, &codes[i * d]);
         }
     }
 
     void FetchRows(const uint32_t* row_ids, size_t count, const RowFunction& row) override {
         for (size_t i = 0; i < count; ++i) {
-            const uint8_t* record = &records[row_ids[i] * record_size];
-            row(i,
-                PDX::LVQ8RecordHeader::Read(record).params,
-                PDX::LVQ8RecordHeader::GetCodes(record));
+            row(i, params[row_ids[i]], &codes[static_cast<size_t>(row_ids[i]) * d]);
         }
         num_fetched.fetch_add(count);
     }
@@ -827,19 +823,17 @@ class LVQ8RowSource : public PDX::IRowSource {
     std::atomic<size_t> num_fetched{0};
 
   private:
-    size_t record_size;
-    std::vector<uint8_t> records;
+    uint32_t d;
+    std::vector<PDX::LVQParams> params;
+    std::vector<uint8_t> codes;
 };
 
 std::vector<PDX::KNNCandidate> SearchWithFetchedRows(
     const PDX::IPDXIndex& index,
-    const float* query,
-    uint32_t d
+    const float* query
 ) {
     auto saq_query = index.CreateSAQQuery(query);
-    std::unique_ptr<float[]> fetched_rows_query(new float[d]);
-    std::copy(query, query + d, fetched_rows_query.get());
-    saq_query->SetFetchedRowsQuery(std::move(fetched_rows_query));
+    saq_query->SetFetchedRowsQuery(query);
     PDX::TopKHeap top_k_heap;
     auto cursor = index.BeginIterativeSearch(
         query,
@@ -926,8 +920,8 @@ TEST(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
     float recall = 0.0f;
     for (size_t q = 0; q < TestUtils::N_QUERIES; ++q) {
         const float* query = data.queries.data() + q * d;
-        const auto results = SearchWithFetchedRows(*index, query, static_cast<uint32_t>(d));
-        const auto paged_results = SearchWithFetchedRows(*loaded, query, static_cast<uint32_t>(d));
+        const auto results = SearchWithFetchedRows(*index, query);
+        const auto paged_results = SearchWithFetchedRows(*loaded, query);
         ASSERT_EQ(results.size(), paged_results.size());
         for (size_t i = 0; i < results.size(); ++i) {
             EXPECT_EQ(results[i].index, paged_results[i].index) << "query " << q;
