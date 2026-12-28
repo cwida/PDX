@@ -814,13 +814,13 @@ class LVQ8RowSource : public PDX::IRowSource {
         }
     }
 
-    void FetchRows(const uint32_t* row_ids, size_t count, PDX::LVQ8Rows& out) override {
-        auto rows = std::make_shared<std::vector<const uint8_t*>>(count);
+    void FetchRows(const uint32_t* row_ids, size_t count, const RowFunction& row) override {
         for (size_t i = 0; i < count; ++i) {
-            (*rows)[i] = &records[row_ids[i] * record_size];
+            const uint8_t* record = &records[row_ids[i] * record_size];
+            row(i,
+                PDX::LVQ8RecordHeader::Read(record).params,
+                PDX::LVQ8RecordHeader::GetCodes(record));
         }
-        out.records = rows->data();
-        out.keep_alive = rows;
         num_fetched.fetch_add(count);
     }
 

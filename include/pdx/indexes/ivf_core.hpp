@@ -3,12 +3,14 @@
 #include "pdx/common.hpp"
 #include "pdx/indexes/centroids.hpp"
 #include "pdx/indexes/cluster.hpp"
+#include "pdx/quantizers/lvq.hpp"
 #include "pdx/quantizers/saq.hpp"
 #include "pdx/utils.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <ostream>
@@ -16,14 +18,6 @@
 #include <vector>
 
 namespace PDX {
-
-// What IRowSource::FetchRows returns: the rows in the order asked for, records[i] the LVQ8 record
-// of row i (LVQ8RecordHeader), or null if the row is gone. keep_alive owns the records and the
-// array, if the source does not.
-struct LVQ8Rows {
-    const uint8_t* const* records = nullptr;
-    std::shared_ptr<void> keep_alive;
-};
 
 // Gives searches the bytes of the clusters an index holds no data for (LoadResidentDataFromStream):
 // Acquire returns them as SaveClusterData wrote them, valid until the matching Release. Called
@@ -41,13 +35,18 @@ class IClusterSource {
 };
 
 // The rows of an SAQ index that stores a prefix of its chunks (SAQModel::HasUnstoredChunks): a
-// search ranks the rows that survive the prefix on them. FetchRows returns their LVQ8 records (not
+// search ranks the rows that survive the prefix on them. FetchRows gives their LVQ8 codes (not
 // normalized), in the rotation of the search's
 // SAQQuery::GetFetchedRowsQuery; row_ids are as the index stores them. Called concurrently.
 class IRowSource {
   public:
+    // Takes row i of row_ids: its LVQ8 parameters and codes, valid during the call
+    using RowFunction =
+        std::function<void(size_t i, const LVQParams& params, const uint8_t* codes)>;
+
     virtual ~IRowSource() = default;
-    virtual void FetchRows(const uint32_t* row_ids, size_t count, LVQ8Rows& out) = 0;
+    // Calls row for each row of row_ids the source still holds
+    virtual void FetchRows(const uint32_t* row_ids, size_t count, const RowFunction& row) = 0;
 };
 
 template <Quantization Q>

@@ -709,32 +709,37 @@ class PDXearch {
         for (size_t i = 0; i < n_survivors; ++i) {
             row_ids[i] = vector_indices[pruning_positions[i]];
         }
-        LVQ8Rows rows;
-        row_source->FetchRows(row_ids.data(), n_survivors, rows);
-        const uint32_t d = pdx_data.num_dimensions;
-        const LVQQuantizer<8> lvq(d);
+        const LVQQuantizer<8> lvq(pdx_data.num_dimensions);
+        // A row the source no longer holds keeps NaN
+        for (size_t i = 0; i < n_survivors; ++i) {
+            pruning_distances[i] = std::numeric_limits<distance_t>::quiet_NaN();
+        }
+        row_source->FetchRows(
+            row_ids.data(),
+            n_survivors,
+            [&](size_t i, LVQParams params, const uint8_t* codes) {
+                if (pdx_data.is_normalized && params.dequantized_squared_norm > 0) {
+                    const float factor = 1.0f / std::sqrt(params.dequantized_squared_norm);
+                    params.quantization_base *= factor;
+                    params.quantization_step *= factor;
+                    params.dequantized_squared_norm = 1.0f;
+                }
+                pruning_distances[i] = lvq.ComputeL2SQ(
+                    query,
+                    saq_query.GetFetchedRowsQuerySum(),
+                    saq_query.GetFetchedRowsQuerySquaredNorm(),
+                    codes,
+                    params
+                );
+            }
+        );
         size_t n_fetched = 0;
         for (size_t i = 0; i < n_survivors; ++i) {
-            const uint8_t* record = rows.records[i];
-            if (record == nullptr) {
-                continue;
+            if (!std::isnan(pruning_distances[i])) {
+                pruning_positions[n_fetched] = pruning_positions[i];
+                pruning_distances[n_fetched] = pruning_distances[i];
+                n_fetched++;
             }
-            LVQParams params = LVQ8RecordHeader::Read(record).params;
-            if (pdx_data.is_normalized && params.dequantized_squared_norm > 0) {
-                const float factor = 1.0f / std::sqrt(params.dequantized_squared_norm);
-                params.quantization_base *= factor;
-                params.quantization_step *= factor;
-                params.dequantized_squared_norm = 1.0f;
-            }
-            pruning_positions[n_fetched] = pruning_positions[i];
-            pruning_distances[n_fetched] = lvq.ComputeL2SQ(
-                query,
-                saq_query.GetFetchedRowsQuerySum(),
-                saq_query.GetFetchedRowsQuerySquaredNorm(),
-                LVQ8RecordHeader::GetCodes(record),
-                params
-            );
-            n_fetched++;
         }
         return n_fetched;
     }

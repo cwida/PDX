@@ -838,8 +838,8 @@ class SAQQuery {
     const float* GetChunkSquaredNormsPtr() const { return chunk_squared_norms.get(); }
     float GetResidualSquaredNorm() const { return residual_squared_norm; }
 
-    // The query in the rotation of the rows IClusterSource::FetchRows returns, normalized if the
-    // index is: needed when the index stores a prefix of its chunks (IVF::stored_saq_chunks)
+    // The query in the rotation of the rows IRowSource::FetchRows gives, normalized if the index
+    // is: needed when the index stores a prefix of its chunks (SAQModel::HasUnstoredChunks)
     void SetFetchedRowsQuery(std::unique_ptr<float[]> query) {
         fetched_rows_query = std::move(query);
         fetched_rows_query_sum = 0.0f;
