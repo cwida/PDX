@@ -762,7 +762,7 @@ class SAQQuantizer : public Quantizer {
     // Below SAQ_MIN_BITS_PER_DIMENSION: the prefix widths (SAQ_PREFIX_CODE_WIDTHS, or with fewer
     // than SAQ_PREFIX_MIN_CHUNKS chunks SAQ_SHORT_PREFIX_CODE_WIDTHS) stretched over the chunks,
     // each chunk taking the width at its middle: 768 dimensions get 6, 4, 2 and 1 bits on 128 each
-    // and nothing on the last 256, 128 dimensions 3 and 1 bits on 64 each. The chunks from the
+    // and nothing on the last 256, 128 dimensions 4 and 1 bits on 64 each. The chunks from the
     // first of width 0 are one 1-bit segment that the index does not store. Returns the stored
     // chunks, or 0 if every chunk is stored.
     static uint32_t PlanStoredPrefix(SAQModel& model) {

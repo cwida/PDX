@@ -124,7 +124,7 @@ static constexpr uint32_t SAQ_MAX_BITS_PER_DIMENSION = 4;
 // an IRowSource.
 static constexpr uint32_t SAQ_MIN_PREFIX_BITS_PER_DIMENSION = 2;
 static constexpr uint32_t SAQ_PREFIX_CODE_WIDTHS[] = {6, 4, 2, 1, 0, 0};
-static constexpr uint32_t SAQ_SHORT_PREFIX_CODE_WIDTHS[] = {4, 3, 2, 1, 1};
+static constexpr uint32_t SAQ_SHORT_PREFIX_CODE_WIDTHS[] = {4, 4, 2, 1, 1};
 static constexpr uint32_t SAQ_PREFIX_MIN_CHUNKS = 6;
 static constexpr uint32_t SAQ_CHUNK_SIZE = H_DIM_SIZE;
 static constexpr uint32_t SAQ_MIN_DIMENSIONS = SAQ_CHUNK_SIZE;
