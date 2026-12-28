@@ -853,8 +853,8 @@ std::vector<PDX::KNNCandidate> SearchWithFetchedRows(
 }
 
 // At 2 bits an SAQ index codes a prefix of its dimensions and saves only that: 6, 4, 2 and 1 bits
-// on a sixth each at 384 dimensions, 4 bits on the first 64 at 128. In memory and paged, a search
-// ranks what survives it on the row source's rows, at the recall of a 4-bit index
+// on 64 each at 384 dimensions, and another 64 at 1 bit at 448. In memory and paged, a search ranks
+// what survives it on the row source's rows, at the recall of a 4-bit index
 class SAQStoredPrefixTest : public ::testing::TestWithParam<std::pair<size_t, uint32_t>> {};
 
 TEST_P(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
@@ -938,8 +938,7 @@ INSTANTIATE_TEST_SUITE_P(
     SAQStoredPrefixTest,
     ::testing::Values(
         std::make_pair(TestUtils::MAX_D, (6 + 4 + 2 + 1) * 64 / 8),
-        std::make_pair(size_t{256}, (4 + 2 + 1) * 64 / 8),
-        std::make_pair(size_t{128}, 4 * 64 / 8)
+        std::make_pair(size_t{448}, (6 + 4 + 2 + 1 + 1) * 64 / 8)
     )
 );
 

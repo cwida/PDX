@@ -245,7 +245,7 @@ class SAQQuantizer : public Quantizer {
         }
 
         uint32_t num_stored_chunks = 0;
-        if (bits_per_dimension < SAQ_MIN_BITS_PER_DIMENSION && d >= SAQ_PREFIX_MIN_DIMENSIONS) {
+        if (bits_per_dimension < SAQ_MIN_BITS_PER_DIMENSION) {
             num_stored_chunks = PlanStoredPrefix(model);
         } else {
             PlanSegments(eigenvalues.get(), bits_per_dimension, executor, model);
@@ -759,45 +759,38 @@ class SAQQuantizer : public Quantizer {
         }
     }
 
-    // Below SAQ_MIN_BITS_PER_DIMENSION, from SAQ_PREFIX_MIN_DIMENSIONS: consecutive widths of
-    // SAQ_PREFIX_CODE_WIDTHS, the k-th ending at k sixths of the dimensions rounded to a whole
-    // chunk (at least one chunk wide), taken while the prefix stays under
-    // SAQ_PREFIX_MAX_BITS_PER_DIMENSION over all dimensions; the first start that covers at least
-    // half of them. The rest is one 1-bit segment that the index does not store. 768 dimensions: 6,
-    // 4, 2 and 1 bits on 128 each; 128: 4 bits on 64. Returns the stored chunks, or 0 if the prefix
-    // covers every dimension.
+    // Below SAQ_MIN_BITS_PER_DIMENSION: the prefix widths (SAQ_PREFIX_CODE_WIDTHS, or with fewer
+    // than SAQ_PREFIX_MIN_CHUNKS chunks SAQ_SHORT_PREFIX_CODE_WIDTHS) stretched over the chunks,
+    // each chunk taking the width at its middle: 768 dimensions get 6, 4, 2 and 1 bits on 128 each
+    // and nothing on the last 256, 128 dimensions 3 and 1 bits on 64 each. The chunks from the
+    // first of width 0 are one 1-bit segment that the index does not store. Returns the stored
+    // chunks, or 0 if every chunk is stored.
     static uint32_t PlanStoredPrefix(SAQModel& model) {
         const uint32_t d = model.num_dimensions;
-        const uint32_t num_widths = std::size(SAQ_PREFIX_CODE_WIDTHS);
+        const uint32_t num_chunks = (d + SAQ_CHUNK_SIZE - 1) / SAQ_CHUNK_SIZE;
+        const bool is_short = num_chunks < SAQ_PREFIX_MIN_CHUNKS;
+        const uint32_t* widths = is_short ? SAQ_SHORT_PREFIX_CODE_WIDTHS : SAQ_PREFIX_CODE_WIDTHS;
+        const uint32_t num_widths =
+            is_short ? std::size(SAQ_SHORT_PREFIX_CODE_WIDTHS) : std::size(SAQ_PREFIX_CODE_WIDTHS);
         std::vector<SAQSegment> segments;
-        uint32_t start = 0;
-        for (uint32_t first = 0; first < num_widths && 2 * start < d; ++first) {
-            segments.clear();
-            start = 0;
-            uint32_t bits = 0;
-            for (uint32_t k = 1; first + k <= num_widths && start < d; ++k) {
-                const uint32_t width = SAQ_PREFIX_CODE_WIDTHS[first + k - 1];
-                const uint32_t sixths_end =
-                    (2 * k * d + SAQ_PREFIX_SHARE_DIVISOR * SAQ_CHUNK_SIZE) /
-                    (2 * SAQ_PREFIX_SHARE_DIVISOR * SAQ_CHUNK_SIZE) * SAQ_CHUNK_SIZE;
-                const uint32_t end = std::min(d, std::max(start + SAQ_CHUNK_SIZE, sixths_end));
-                if (static_cast<float>(bits + width * (end - start)) >=
-                    SAQ_PREFIX_MAX_BITS_PER_DIMENSION * static_cast<float>(d)) {
-                    break;
-                }
-                segments.push_back({start, end, width, 0.0f});
-                bits += width * (end - start);
-                start = end;
+        uint32_t chunk = 0;
+        for (; chunk < num_chunks; ++chunk) {
+            const uint32_t width = widths[(2 * chunk + 1) * num_widths / (2 * num_chunks)];
+            if (width == 0) {
+                segments.push_back({chunk * SAQ_CHUNK_SIZE, d, 1, 0.0f});
+                break;
             }
-        }
-        const bool has_unstored_chunks = start < d;
-        if (has_unstored_chunks) {
-            segments.push_back({start, d, 1, 0.0f});
+            const uint32_t end = std::min(d, (chunk + 1) * SAQ_CHUNK_SIZE);
+            if (!segments.empty() && segments.back().width == width) {
+                segments.back().end = end;
+            } else {
+                segments.push_back({chunk * SAQ_CHUNK_SIZE, end, width, 0.0f});
+            }
         }
         model.num_segments = static_cast<uint32_t>(segments.size());
         model.segments.reset(new SAQSegment[segments.size()]);
         std::copy(segments.begin(), segments.end(), model.segments.get());
-        return has_unstored_chunks ? start / SAQ_CHUNK_SIZE : 0;
+        return chunk < num_chunks ? chunk : 0;
     }
 };
 
