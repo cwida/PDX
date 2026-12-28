@@ -735,8 +735,9 @@ TEST(SAQPruningBoundTest, OneCutoffTakesTheOddPseudoQueriesQuantile) {
     EXPECT_EQ(epsilon_without_even, epsilon);
 }
 
-// One chunk leaves no cutoff to calibrate, two leave one: both keep the recall of a bound that
-// barely prunes
+// One chunk leaves no cutoff before the last to calibrate (its eps is the margin for the coding
+// error, which only a search that ranks fetched rows uses), two leave one: both keep the recall
+// of a bound that barely prunes
 TEST(SAQPruningBoundTest, OneAndTwoChunkIndexesKeepRecall) {
     for (const size_t d : {size_t{PDX::SAQ_CHUNK_SIZE}, size_t{2} * PDX::SAQ_CHUNK_SIZE}) {
         const auto data = TestUtils::LoadTestData(d);
@@ -761,7 +762,7 @@ TEST(SAQPruningBoundTest, OneAndTwoChunkIndexesKeepRecall) {
             PDX::PDXIndexSAQ index(config);
             index.BuildIndex(data.train.data(), TestUtils::N_TRAIN);
             if (d == PDX::SAQ_CHUNK_SIZE) {
-                EXPECT_EQ(index.GetSearcher().pdx_data.saq_chunk_epsilons[0], 0.0f);
+                EXPECT_GT(index.GetSearcher().pdx_data.saq_chunk_epsilons[0], 0.0f);
             }
             index.SetNProbe(PRUNING_TEST_N_PROBE);
             return TestUtils::ComputeAverageRecall(

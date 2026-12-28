@@ -782,9 +782,11 @@ class PDXearch {
         const uint32_t chunks_in_data =
             data_holds_unstored_chunks ? model.num_chunks : stored_chunks;
         const float kth_distance = top_k_heap.kth_distance.load(std::memory_order_relaxed);
+        // Without fetched rows the last chunk's estimate is the distance: it prunes at the k-th
         const auto chunk_threshold = [&](uint32_t chunk_idx) {
-            return chunk_idx + 1 == model.num_chunks ? kth_distance
-                                                     : kth_distance + chunk_margins[chunk_idx];
+            return chunk_idx + 1 == model.num_chunks && !RanksFetchedRows()
+                       ? kth_distance
+                       : kth_distance + chunk_margins[chunk_idx];
         };
         const auto* additive_factors = reinterpret_cast<const float*>(
             data + buffer_stride * model.GetAdditiveFactorOffset(chunks_in_data)
@@ -1562,6 +1564,11 @@ class PDXearch {
                 remaining_squared_norm +=
                     search_cursor.saq_query->GetChunkSquaredNormsPtr()[chunk_idx];
             }
+            // After the last chunk the margin covers the error of the estimate itself, for a search
+            // that ranks fetched rows
+            search_cursor.saq_chunk_margins[model.num_chunks - 1] =
+                pdx_data.saq_chunk_epsilons[model.num_chunks - 1] *
+                std::sqrt(remaining_squared_norm);
         } else {
             search_cursor.prepared_query = search_cursor.query.get();
         }

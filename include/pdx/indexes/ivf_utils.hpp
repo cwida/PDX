@@ -11,6 +11,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -989,9 +990,11 @@ class IVFUtils : public skmeans::AllocatorHolder {
         const SAQModel& model = index.saq_model;
         const uint32_t d = index.num_dimensions;
         const uint32_t num_chunks = model.num_chunks;
-        // A single chunk prunes at the k-th distance itself: there is no cutoff to calibrate
+        index.saq_chunk_epsilons[num_chunks - 1] = CalibrateSAQEstimateEpsilon(
+            index, pseudo_queries, pseudo_query_row_ids, num_pseudo_queries, significance
+        );
+        // A single chunk has no cutoff before the last to calibrate
         if (num_chunks == 1) {
-            index.saq_chunk_epsilons[0] = 0.0f;
             return;
         }
         const float missing_ratio = std::numeric_limits<float>::quiet_NaN();
@@ -1134,8 +1137,82 @@ class IVFUtils : public skmeans::AllocatorHolder {
             significance,
             index.saq_chunk_epsilons.get()
         );
-        // The last chunk prunes at the k-th distance itself
-        index.saq_chunk_epsilons[num_chunks - 1] = 0.0f;
+    }
+
+    // The margin after the last chunk of a search that ranks fetched rows: its estimate misses the
+    // row by about 2 <q_c, x - y>, y being the row as coded. eps is the (1 - significance) quantile
+    // of that term over |q_c|, for each pseudo-query against the next SAQ_CALIBRATION_NEIGHBORS
+    // ones as coded in the index: the coding error does not depend on how near the row is. 0
+    // without the pseudo-queries' row ids.
+    float CalibrateSAQEstimateEpsilon(
+        const IVF<SAQ>& index,
+        const float* pseudo_queries,
+        const size_t* pseudo_query_row_ids,
+        const size_t num_pseudo_queries,
+        const double significance
+    ) const {
+        if (pseudo_query_row_ids == nullptr || num_pseudo_queries < 2) {
+            return 0.0f;
+        }
+        const SAQModel& model = index.saq_model;
+        const uint32_t d = index.num_dimensions;
+        std::unordered_map<size_t, size_t> sample_positions;
+        for (size_t i = 0; i < num_pseudo_queries; ++i) {
+            sample_positions.emplace(pseudo_query_row_ids[i], i);
+        }
+        // Each pseudo-query as the index codes it
+        const ClusterFormat<SAQ> format = index.GetClusterFormat();
+        const SAQQuantizer quantizer(d);
+        auto coded = skmeans::AllocateBuffer<float>(GetAllocator(), num_pseudo_queries * d);
+        std::vector<bool> is_coded(num_pseudo_queries, false);
+        std::unique_ptr<uint8_t[]> encoded(new uint8_t[index.GetValuesPerEmbedding()]);
+        for (uint32_t cluster_id = 0; cluster_id < index.num_clusters; ++cluster_id) {
+            const auto& cluster = index.clusters[cluster_id];
+            for (uint32_t position = 0; position < cluster.used_capacity; ++position) {
+                const auto found = sample_positions.find(cluster.indices[position]);
+                if (found == sample_positions.end()) {
+                    continue;
+                }
+                Cluster<SAQ>::ReadEmbeddingFromPDXBuffer(
+                    cluster.data.get(), cluster.max_capacity, format, position, encoded.get()
+                );
+                quantizer.DecodeEmbedding(encoded.get(), model, coded.get() + found->second * d);
+                is_coded[found->second] = true;
+            }
+        }
+        std::vector<float> ratios;
+        ratios.reserve(num_pseudo_queries * SAQ_CALIBRATION_NEIGHBORS);
+        for (size_t query_idx = 0; query_idx < num_pseudo_queries; ++query_idx) {
+            const float* query = pseudo_queries + query_idx * d;
+            float query_squared_norm = 0.0f;
+            for (uint32_t j = 0; j < d; ++j) {
+                const float centered = query[j] - model.rotated_mean[j];
+                query_squared_norm += centered * centered;
+            }
+            if (query_squared_norm <= 0.0f) {
+                continue;
+            }
+            for (size_t offset = 1; offset <= SAQ_CALIBRATION_NEIGHBORS; ++offset) {
+                const size_t row_idx = (query_idx + offset) % num_pseudo_queries;
+                if (row_idx == query_idx || !is_coded[row_idx]) {
+                    continue;
+                }
+                const float* row = pseudo_queries + row_idx * d;
+                const float* row_coded = coded.get() + row_idx * d;
+                float error_dot = 0.0f;
+                for (uint32_t j = 0; j < d; ++j) {
+                    error_dot += (query[j] - model.rotated_mean[j]) * (row[j] - row_coded[j]);
+                }
+                ratios.push_back(2.0f * error_dot / std::sqrt(query_squared_norm));
+            }
+        }
+        if (ratios.empty()) {
+            return 0.0f;
+        }
+        const auto rank =
+            static_cast<size_t>((1.0 - significance) * static_cast<double>(ratios.size() - 1));
+        std::nth_element(ratios.begin(), ratios.begin() + rank, ratios.end());
+        return std::max(0.0f, ratios[rank]);
     }
 
     // eps_k for each of num_cutoffs chunks, from ratios[k * num_pairs + pair], NaN where missing. A
