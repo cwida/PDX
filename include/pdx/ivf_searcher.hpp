@@ -92,6 +92,12 @@ class PDXearch {
     IClusterSource* cluster_source = nullptr;
     IRowSource* row_source = nullptr;
 
+    // With a row source, or an index that stores a prefix of its SAQ chunks, the rows that survive
+    // the stored chunks are ranked on the rows the row source fetches
+    bool RanksFetchedRows() const {
+        return row_source != nullptr || pdx_data.saq_model.HasUnstoredChunks();
+    }
+
     PDXearch(index_t& data_index, Pruner& pruner)
         : quantizer(data_index.num_dimensions), pruner(pruner), pdx_data(data_index) {}
 
@@ -701,8 +707,7 @@ class PDXearch {
         const LVQInt8Query* query = saq_query.GetFetchedRowsQuery();
         if (query == nullptr || row_source == nullptr) {
             throw std::logic_error(
-                "An index that stores a prefix of its SAQ chunks needs a row source and "
-                "SAQQuery::SetFetchedRowsQuery"
+                "Ranking fetched rows needs a row source and SAQQuery::SetFetchedRowsQuery"
             );
         }
         std::vector<uint32_t> row_ids(n_survivors);
@@ -771,9 +776,8 @@ class PDXearch {
             return;
         }
         const SAQModel& model = pdx_data.saq_model;
-        // Of an index that stores a prefix of the chunks, the rows that survive it are ranked on
-        // the rows the row source fetches. A cluster in memory also holds the other chunks, before
-        // the factors.
+        // Of an index that stores a prefix of the chunks, a cluster in memory also holds the other
+        // chunks, before the factors.
         const uint32_t stored_chunks = model.num_stored_chunks;
         const uint32_t chunks_in_data =
             data_holds_unstored_chunks ? model.num_chunks : stored_chunks;
@@ -907,7 +911,7 @@ class PDXearch {
                 }
                 top_k_heap.PublishKthDistance(k);
             };
-        if (stored_chunks < model.num_chunks) {
+        if (RanksFetchedRows()) {
             if (kth_distance == TopKHeap::NOT_FULL_KTH_DISTANCE) {
                 // Every row survived the +inf threshold: the k with the best estimates fill the
                 // heap, and the others are kept below its k-th distance plus the last stored
@@ -1181,9 +1185,9 @@ class PDXearch {
             if constexpr (Q == SAQ) {
                 // With few passing rows the first clusters take the pruning kernels too, at the
                 // +inf threshold of a heap that holds fewer than k
-                // (an index that stores a prefix of its chunks has no estimates over all of them)
+                // (a search that ranks fetched rows merges no estimates into the heap)
                 const bool start_with_pruning_kernels =
-                    s.pdx_data.saq_model.HasUnstoredChunks() ||
+                    s.RanksFetchedRows() ||
                     (FILTERED && static_cast<float>(passing_tuples) <
                                      SAQ_PRUNING_START_MAX_PASSING_FRACTION *
                                          static_cast<float>(cluster.used_capacity));
