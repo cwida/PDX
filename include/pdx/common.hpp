@@ -118,9 +118,9 @@ static constexpr size_t FLAT_SEARCHER_BULK_SEARCH_SIZE_THRESHOLD = 512;
 static constexpr uint32_t SAQ_MIN_BITS_PER_DIMENSION = 3;
 static constexpr uint32_t SAQ_MAX_BITS_PER_DIMENSION = 4;
 // Below SAQ_MIN_BITS_PER_DIMENSION, from two chunks, the plan codes consecutive widths of
-// SAQ_PREFIX_CODE_WIDTHS on a 1/SAQ_PREFIX_SHARE_DIVISOR share of the dimensions each, covering at
-// least half of them at under SAQ_PREFIX_MAX_BITS_PER_DIMENSION, and stores none of the rest
-// (SAQQuantizer::PlanStoredPrefix). A search ranks what survives the prefix on the rows of an
+// SAQ_PREFIX_CODE_WIDTHS on about a 1/SAQ_PREFIX_SHARE_DIVISOR share of the dimensions each,
+// covering at least half of them at under SAQ_PREFIX_MAX_BITS_PER_DIMENSION, and stores none of the
+// rest (SAQQuantizer::PlanStoredPrefix). A search ranks what survives the prefix on the rows of an
 // IRowSource.
 static constexpr uint32_t SAQ_MIN_PREFIX_BITS_PER_DIMENSION = 2;
 static constexpr uint32_t SAQ_PREFIX_CODE_WIDTHS[] = {6, 4, 2, 1};
