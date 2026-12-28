@@ -126,10 +126,8 @@ class ClusterSketchQuantizer {
                 ) /
                 static_cast<float>(num_dimensions - 1)
             );
-        float* factors = reinterpret_cast<float*>(sketch_row + code_size_in_bytes);
-        std::memcpy(factors, &f_add, sizeof(float));
-        std::memcpy(factors + 1, &f_rescale, sizeof(float));
-        std::memcpy(factors + 2, &f_error, sizeof(float));
+        const float factors[3] = {f_add, f_rescale, f_error};
+        std::memcpy(sketch_row + code_size_in_bytes, factors, sizeof(factors));
     }
 
     // FastScan order (RaBitQ-Library's pack_codes): code byte i of the batch's rows is a column of
