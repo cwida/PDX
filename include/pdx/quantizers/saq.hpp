@@ -759,23 +759,41 @@ class SAQQuantizer : public Quantizer {
         }
     }
 
-    // Below SAQ_MIN_BITS_PER_DIMENSION, from SAQ_PREFIX_MIN_DIMENSIONS: SAQ_PREFIX_CODE_WIDTHS bits
-    // on a sixth of the dimensions each, in whole chunks (the last width's share rounded up, the
-    // others' down), and the rest as one 1-bit segment that the index does not store. Returns the
-    // stored chunks, or 0 if the prefix covers every dimension.
+    // Below SAQ_MIN_BITS_PER_DIMENSION, from SAQ_PREFIX_MIN_DIMENSIONS: consecutive widths of
+    // SAQ_PREFIX_CODE_WIDTHS, each on a sixth of the dimensions in whole chunks (at least one), the
+    // 1-bit width on enough to reach half of them; the first start whose widths, taken while they
+    // stay under SAQ_PREFIX_MAX_BITS_PER_DIMENSION over all dimensions, cover at least half. The
+    // rest is one 1-bit segment that the index does not store. 768 dimensions: 6, 4, 2 and 1 bits
+    // on 128 each; 128: 4 bits on 64. Returns the stored chunks, or 0 if the prefix covers every
+    // dimension.
     static uint32_t PlanStoredPrefix(SAQModel& model) {
         const uint32_t d = model.num_dimensions;
         const uint32_t share = d / SAQ_PREFIX_SHARE_DIVISOR;
-        const size_t num_widths = std::size(SAQ_PREFIX_CODE_WIDTHS);
+        const uint32_t width_length = std::max(share / SAQ_CHUNK_SIZE, 1u) * SAQ_CHUNK_SIZE;
         std::vector<SAQSegment> segments;
         uint32_t start = 0;
-        for (size_t width_idx = 0; width_idx < num_widths && start < d; ++width_idx) {
-            const uint32_t length = width_idx + 1 == num_widths
-                                        ? AlignValue<uint32_t, SAQ_CHUNK_SIZE>(share)
-                                        : share / SAQ_CHUNK_SIZE * SAQ_CHUNK_SIZE;
-            const uint32_t end = std::min(d, start + length);
-            segments.push_back({start, end, SAQ_PREFIX_CODE_WIDTHS[width_idx], 0.0f});
-            start = end;
+        for (size_t first = 0; first < std::size(SAQ_PREFIX_CODE_WIDTHS) && 2 * start < d;
+             ++first) {
+            segments.clear();
+            start = 0;
+            float bits = 0.0f;
+            for (size_t width_idx = first; width_idx < std::size(SAQ_PREFIX_CODE_WIDTHS);
+                 ++width_idx) {
+                const uint32_t width = SAQ_PREFIX_CODE_WIDTHS[width_idx];
+                const uint32_t half_rest = (d + 1) / 2 > start ? (d + 1) / 2 - start : 0;
+                const uint32_t length = std::min(
+                    d - start,
+                    width == 1 ? AlignValue<uint32_t, SAQ_CHUNK_SIZE>(std::max(share, half_rest))
+                               : width_length
+                );
+                if (length == 0 || bits + static_cast<float>(width * length) >=
+                                       SAQ_PREFIX_MAX_BITS_PER_DIMENSION * static_cast<float>(d)) {
+                    break;
+                }
+                segments.push_back({start, start + length, width, 0.0f});
+                bits += static_cast<float>(width * length);
+                start += length;
+            }
         }
         const bool has_unstored_chunks = start < d;
         if (has_unstored_chunks) {

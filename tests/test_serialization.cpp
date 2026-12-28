@@ -852,11 +852,13 @@ std::vector<PDX::KNNCandidate> SearchWithFetchedRows(
     return PDX::BuildResultSetFromHeap(TestUtils::KNN, top_k_heap.heap);
 }
 
-// At 2 bits an SAQ index codes 6, 4, 2 and 1 bits on a sixth of its dimensions each and saves only
-// that prefix: in memory and
-// paged, a search ranks what survives it on the row source's rows, at the recall of a 4-bit index
-TEST(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
-    const size_t d = TestUtils::MAX_D;
+// At 2 bits an SAQ index codes a prefix of its dimensions and saves only that: 6, 4, 2 and 1 bits
+// on a sixth each at 384 dimensions, 4 bits on the first 64 at 128. In memory and paged, a search
+// ranks what survives it on the row source's rows, at the recall of a 4-bit index
+class SAQStoredPrefixTest : public ::testing::TestWithParam<std::pair<size_t, uint32_t>> {};
+
+TEST_P(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
+    const auto [d, stored_code_bytes] = GetParam();
     // The variance of real embeddings falls off over the principal components, which makes a
     // prefix worth more than the same bits over all of them
     TestUtils::TestData data;
@@ -892,11 +894,7 @@ TEST(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
     const PDX::SAQModel& model =
         dynamic_cast<PDX::PDXIndexSAQ&>(*index).GetSearcher().pdx_data.saq_model;
     ASSERT_TRUE(model.HasUnstoredChunks());
-    uint32_t prefix_code_bits = 0;
-    for (const uint32_t width : PDX::SAQ_PREFIX_CODE_WIDTHS) {
-        prefix_code_bits += width * (d / PDX::SAQ_PREFIX_SHARE_DIVISOR);
-    }
-    EXPECT_EQ(model.chunk_record_offsets[model.num_stored_chunks], prefix_code_bits / 8);
+    EXPECT_EQ(model.chunk_record_offsets[model.num_stored_chunks], stored_code_bytes);
 
     // Without the query in the rows' rotation and a row source there is nothing to rank on
     EXPECT_THROW(index->Search(data.queries.data(), TestUtils::KNN), std::logic_error);
@@ -934,6 +932,16 @@ TEST(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
     EXPECT_GT(rows.num_fetched.load(), 0u);
     EXPECT_LT(rows.num_fetched.load(), 2 * TestUtils::N_QUERIES * TestUtils::N_TRAIN / 10);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    Dimensions,
+    SAQStoredPrefixTest,
+    ::testing::Values(
+        std::make_pair(TestUtils::MAX_D, (6 + 4 + 2 + 1) * 64 / 8),
+        std::make_pair(size_t{256}, (4 + 2 + 1) * 64 / 8),
+        std::make_pair(size_t{128}, 4 * 64 / 8)
+    )
+);
 
 TEST(RotationSerialization, UnknownKindThrows) {
     std::stringstream stream;
