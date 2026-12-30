@@ -189,10 +189,11 @@ class FlatIndex : public IPDXIndex {
         const std::vector<size_t>* passing_row_ids,
         bool is_query_transformed = false,
         const ClustersAccessOrder* /*clusters_access_order*/ = nullptr,
-        const CentroidRankingQuery* /*ranking_query*/ = nullptr,
+        const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr,
         const SAQQuery* /*saq_query*/ = nullptr
     ) const override {
+        query_embedding = CentroidRankingQuery::FlatQuery(ranking_query, query_embedding);
         if (!passing_row_ids) {
             return std::make_unique<FlatSearcher::IterativeSearch>(searcher->BeginIterativeSearch(
                 query_embedding, knn, top_k_heap, is_query_transformed
@@ -232,10 +233,11 @@ class FlatIndex : public IPDXIndex {
         const PredicateEvaluator& evaluator,
         bool is_query_transformed = false,
         const ClustersAccessOrder* /*clusters_access_order*/ = nullptr,
-        const CentroidRankingQuery* /*ranking_query*/ = nullptr,
+        const CentroidRankingQuery* ranking_query = nullptr,
         const ClusterSketchQueryTable* /*sketch_query_table*/ = nullptr,
         const SAQQuery* /*saq_query*/ = nullptr
     ) const override {
+        query_embedding = CentroidRankingQuery::FlatQuery(ranking_query, query_embedding);
         auto positions = std::make_unique<std::vector<uint32_t>>();
         positions->reserve(evaluator.total_passing_tuples);
         for (uint32_t position = 0; position < index.UsedCapacity(); position++) {
@@ -272,8 +274,9 @@ class FlatIndex : public IPDXIndex {
         const float* query_embedding,
         bool is_query_transformed,
         float* out,
-        const CentroidRankingQuery* /*ranking_query*/ = nullptr
+        const CentroidRankingQuery* ranking_query = nullptr
     ) const override {
+        query_embedding = CentroidRankingQuery::FlatQuery(ranking_query, query_embedding);
         searcher->GetDistancesToCentroids(query_embedding, is_query_transformed, out);
     }
 
@@ -281,8 +284,9 @@ class FlatIndex : public IPDXIndex {
     ClustersAccessOrder GetClustersAccessOrder(
         const float* query_embedding,
         bool is_query_transformed = false,
-        const CentroidRankingQuery* /*ranking_query*/ = nullptr
+        const CentroidRankingQuery* ranking_query = nullptr
     ) const override {
+        query_embedding = CentroidRankingQuery::FlatQuery(ranking_query, query_embedding);
         ClustersAccessOrder clusters_access_order{{0}, std::vector<float>(1)};
         searcher->GetDistancesToCentroids(
             query_embedding,

@@ -11,7 +11,6 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -43,8 +42,7 @@ struct PDXIndexConfig {
     bool expect_appends = true; // false: built clusters get one free slot (not serialized)
     CentroidQuantization centroid_quantization = CentroidQuantization::F32;
     ClusterStorageOrder cluster_storage_order = ClusterStorageOrder::NEAREST_CENTROID_CHAIN;
-    // Below SAQ_MIN_BITS_PER_DIMENSION: a stored prefix of the chunks (SAQ_PREFIX_CODE_WIDTHS), and
-    // searches need SetRowSource
+    // A stored prefix needs SetRowSource for final ranking.
     uint32_t saq_bits_per_dimension = 3;
     float saq_pruning_significance = 0.01f;
     bool saq_codes_around_leaf_centroids = false;
@@ -169,9 +167,12 @@ inline void WriteStreamHeader(
 }
 
 // The rotation of the file format (Save(path) / Restore(path)): its kind, its dimensions, then the
-// dense matrix (d × d floats) or the FHT rotator's packed signs.
+// dense matrix (input × output floats) or the FHT rotator's packed signs.
 inline void WriteRotation(std::ostream& out, const ADSamplingPruner& pruner) {
-    WriteValue(out, static_cast<uint8_t>(pruner.GetRotationKind()));
+    const bool projected = pruner.GetOutputDimensions() != pruner.num_dimensions;
+    WriteValue(
+        out, static_cast<uint8_t>(projected ? RotationKind::PROJECTION : pruner.GetRotationKind())
+    );
     WriteValue(out, pruner.num_dimensions);
     if (pruner.GetRotationKind() == RotationKind::FHT) {
         const auto& signs = pruner.GetPackedSigns();
@@ -179,6 +180,9 @@ inline void WriteRotation(std::ostream& out, const ADSamplingPruner& pruner) {
             reinterpret_cast<const char*>(signs.data()), static_cast<std::streamsize>(signs.size())
         );
     } else {
+        if (projected) {
+            WriteValue(out, pruner.GetOutputDimensions());
+        }
         const auto& matrix = pruner.GetMatrix();
         out.write(
             reinterpret_cast<const char*>(matrix.data()),
@@ -192,12 +196,18 @@ std::unique_ptr<ADSamplingPruner> ReadRotation(Reader& reader, MemoryAllocator& 
     const auto kind = static_cast<RotationKind>(ReadValue<uint8_t>(reader));
     const auto num_dimensions = ReadValue<uint32_t>(reader);
     switch (kind) {
+    case RotationKind::PROJECTION:
     case RotationKind::DENSE: {
-        const size_t num_values = static_cast<size_t>(num_dimensions) * num_dimensions;
+        const auto output_dimensions =
+            kind == RotationKind::PROJECTION ? ReadValue<uint32_t>(reader) : num_dimensions;
+        if (!output_dimensions || output_dimensions > num_dimensions) {
+            throw std::runtime_error("Invalid projection dimensions");
+        }
+        const size_t num_values = static_cast<size_t>(num_dimensions) * output_dimensions;
         auto values = skmeans::AllocateBuffer<float>(allocator, num_values);
         reader.Read(values.get(), sizeof(float) * num_values);
         return std::make_unique<ADSamplingPruner>(
-            num_dimensions, values.get(), num_dimensions, &allocator
+            output_dimensions, values.get(), num_dimensions, &allocator
         );
     }
     case RotationKind::FHT: {
@@ -990,9 +1000,7 @@ class IVFUtils : public skmeans::AllocatorHolder {
         const SAQModel& model = index.saq_model;
         const uint32_t d = index.num_dimensions;
         const uint32_t num_chunks = model.num_chunks;
-        index.saq_chunk_epsilons[num_chunks - 1] = CalibrateSAQEstimateEpsilon(
-            index, pseudo_queries, pseudo_query_row_ids, num_pseudo_queries, significance
-        );
+        index.saq_chunk_epsilons[num_chunks - 1] = 0.0f;
         // A single chunk has no cutoff before the last to calibrate
         if (num_chunks == 1) {
             return;
@@ -1137,82 +1145,6 @@ class IVFUtils : public skmeans::AllocatorHolder {
             significance,
             index.saq_chunk_epsilons.get()
         );
-    }
-
-    // The margin after the last chunk of a search that ranks fetched rows: its estimate misses the
-    // row by about 2 <q_c, x - y>, y being the row as coded. eps is the (1 - significance) quantile
-    // of that term over |q_c|, for each pseudo-query against the next SAQ_CALIBRATION_NEIGHBORS
-    // ones as coded in the index: the coding error does not depend on how near the row is. 0
-    // without the pseudo-queries' row ids.
-    float CalibrateSAQEstimateEpsilon(
-        const IVF<SAQ>& index,
-        const float* pseudo_queries,
-        const size_t* pseudo_query_row_ids,
-        const size_t num_pseudo_queries,
-        const double significance
-    ) const {
-        if (pseudo_query_row_ids == nullptr || num_pseudo_queries < 2) {
-            return 0.0f;
-        }
-        const SAQModel& model = index.saq_model;
-        const uint32_t d = index.num_dimensions;
-        std::unordered_map<size_t, size_t> sample_positions;
-        for (size_t i = 0; i < num_pseudo_queries; ++i) {
-            sample_positions.emplace(pseudo_query_row_ids[i], i);
-        }
-        // Each pseudo-query as the index codes it
-        const ClusterFormat<SAQ> format = index.GetClusterFormat();
-        const SAQQuantizer quantizer(d);
-        auto coded = skmeans::AllocateBuffer<float>(GetAllocator(), num_pseudo_queries * d);
-        std::vector<bool> is_coded(num_pseudo_queries, false);
-        std::unique_ptr<uint8_t[]> encoded(new uint8_t[index.GetValuesPerEmbedding()]);
-        for (uint32_t cluster_id = 0; cluster_id < index.num_clusters; ++cluster_id) {
-            const auto& cluster = index.clusters[cluster_id];
-            for (uint32_t position = 0; position < cluster.used_capacity; ++position) {
-                const auto found = sample_positions.find(cluster.indices[position]);
-                if (found == sample_positions.end()) {
-                    continue;
-                }
-                Cluster<SAQ>::ReadEmbeddingFromPDXBuffer(
-                    cluster.data.get(), cluster.max_capacity, format, position, encoded.get()
-                );
-                quantizer.DecodeEmbedding(encoded.get(), model, coded.get() + found->second * d);
-                is_coded[found->second] = true;
-            }
-        }
-        std::vector<float> ratios;
-        ratios.reserve(num_pseudo_queries * SAQ_CALIBRATION_NEIGHBORS);
-        for (size_t query_idx = 0; query_idx < num_pseudo_queries; ++query_idx) {
-            const float* query = pseudo_queries + query_idx * d;
-            float query_squared_norm = 0.0f;
-            for (uint32_t j = 0; j < d; ++j) {
-                const float centered = query[j] - model.rotated_mean[j];
-                query_squared_norm += centered * centered;
-            }
-            if (query_squared_norm <= 0.0f) {
-                continue;
-            }
-            for (size_t offset = 1; offset <= SAQ_CALIBRATION_NEIGHBORS; ++offset) {
-                const size_t row_idx = (query_idx + offset) % num_pseudo_queries;
-                if (row_idx == query_idx || !is_coded[row_idx]) {
-                    continue;
-                }
-                const float* row = pseudo_queries + row_idx * d;
-                const float* row_coded = coded.get() + row_idx * d;
-                float error_dot = 0.0f;
-                for (uint32_t j = 0; j < d; ++j) {
-                    error_dot += (query[j] - model.rotated_mean[j]) * (row[j] - row_coded[j]);
-                }
-                ratios.push_back(2.0f * error_dot / std::sqrt(query_squared_norm));
-            }
-        }
-        if (ratios.empty()) {
-            return 0.0f;
-        }
-        const auto rank =
-            static_cast<size_t>((1.0 - significance) * static_cast<double>(ratios.size() - 1));
-        std::nth_element(ratios.begin(), ratios.begin() + rank, ratios.end());
-        return std::max(0.0f, ratios[rank]);
     }
 
     // eps_k for each of num_cutoffs chunks, from ratios[k * num_pairs + pair], NaN where missing. A

@@ -714,7 +714,7 @@ class PDXearch {
         for (size_t i = 0; i < n_survivors; ++i) {
             row_ids[i] = vector_indices[pruning_positions[i]];
         }
-        const uint32_t d = pdx_data.num_dimensions;
+        const uint32_t d = query->GetNumDimensions();
         const LVQQuantizer<8> lvq(d);
         // The int8 kernel reads whole chunks of codes
         std::vector<uint8_t> padded_codes(
@@ -782,12 +782,6 @@ class PDXearch {
         const uint32_t chunks_in_data =
             data_holds_unstored_chunks ? model.num_chunks : stored_chunks;
         const float kth_distance = top_k_heap.kth_distance.load(std::memory_order_relaxed);
-        // Without fetched rows the last chunk's estimate is the distance: it prunes at the k-th
-        const auto chunk_threshold = [&](uint32_t chunk_idx) {
-            return chunk_idx + 1 == model.num_chunks && !RanksFetchedRows()
-                       ? kth_distance
-                       : kth_distance + chunk_margins[chunk_idx];
-        };
         const auto* additive_factors = reinterpret_cast<const float*>(
             data + buffer_stride * model.GetAdditiveFactorOffset(chunks_in_data)
         );
@@ -823,7 +817,7 @@ class PDXearch {
                 dot_scales[0],
                 dot_offsets[0],
                 rescales,
-                chunk_threshold(0),
+                kth_distance + chunk_margins[0],
                 pruning_positions,
                 pruning_distances,
                 pruning_rescales,
@@ -844,7 +838,7 @@ class PDXearch {
                 query_squared_distance,
                 rescales,
                 additive_factors,
-                chunk_threshold(0),
+                kth_distance + chunk_margins[0],
                 pruning_positions,
                 pruning_distances,
                 pruning_rescales,
@@ -862,7 +856,7 @@ class PDXearch {
                 rescales,
                 additive_factors,
                 selection_vector,
-                chunk_threshold(0),
+                kth_distance + chunk_margins[0],
                 pruning_positions,
                 pruning_distances,
                 pruning_rescales
@@ -881,7 +875,7 @@ class PDXearch {
                 dot_scales[chunk_idx],
                 dot_offsets[chunk_idx],
                 segment_rescales,
-                chunk_threshold(chunk_idx),
+                kth_distance + chunk_margins[chunk_idx],
                 pruning_positions,
                 pruning_distances,
                 pruning_rescales,
@@ -1564,11 +1558,22 @@ class PDXearch {
                 remaining_squared_norm +=
                     search_cursor.saq_query->GetChunkSquaredNormsPtr()[chunk_idx];
             }
-            // After the last chunk the margin covers the error of the estimate itself, for a search
-            // that ranks fetched rows
-            search_cursor.saq_chunk_margins[model.num_chunks - 1] =
-                pdx_data.saq_chunk_epsilons[model.num_chunks - 1] *
-                std::sqrt(remaining_squared_norm);
+            // Ranking fetched rows, the last stored estimate may exceed the k-th distance by one
+            // standard deviation of its code error, 2 <q, y - code>. Over a 64-dimension chunk
+            // coded in b bits that has variance 4 * SAQ_CODE_ERROR / 4^b * |q|^2 |y|^2 / 64, with
+            // the query standing in for the row
+            if (RanksFetchedRows()) {
+                float squared_error = 0.0f;
+                for (uint32_t chunk_idx = 0; chunk_idx < model.num_stored_chunks; ++chunk_idx) {
+                    const float scaled_squared_norm = std::ldexp(
+                        saq_query->GetChunkSquaredNormsPtr()[chunk_idx],
+                        -static_cast<int>(model.chunk_widths[chunk_idx])
+                    );
+                    squared_error += scaled_squared_norm * scaled_squared_norm;
+                }
+                search_cursor.saq_chunk_margins[model.num_stored_chunks - 1] +=
+                    2.0f * std::sqrt(SAQ_CODE_ERROR / SAQ_CHUNK_SIZE * squared_error);
+            }
         } else {
             search_cursor.prepared_query = search_cursor.query.get();
         }

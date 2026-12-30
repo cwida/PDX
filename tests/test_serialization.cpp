@@ -788,6 +788,10 @@ TEST(RotationSerialization, RoundTripRotatesIdentically) {
         ASSERT_EQ(pruner.GetRotationKind(), kind);
         std::stringstream stream;
         PDX::WriteRotation(stream, pruner);
+        if (kind == PDX::RotationKind::DENSE) {
+            // Standalone files have no version. Square matrices have only one dimension field.
+            EXPECT_EQ(stream.str().size(), 1 + sizeof(uint32_t) + sizeof(float) * d * d);
+        }
         PDX::StreamReader reader{stream};
         const auto loaded = PDX::ReadRotation(reader, allocator);
         EXPECT_EQ(loaded->GetRotationKind(), kind);
@@ -852,13 +856,10 @@ std::vector<PDX::KNNCandidate> SearchWithFetchedRows(
     return PDX::BuildResultSetFromHeap(TestUtils::KNN, top_k_heap.heap);
 }
 
-// At 2 bits an SAQ index codes a prefix of its dimensions and saves only that: 6, 4, 2 and 1 bits
-// on 64 each at 384 dimensions, and another 64 at 1 bit at 448. In memory and paged, a search ranks
-// what survives it on the row source's rows, at the recall of a 4-bit index
-class SAQStoredPrefixTest : public ::testing::TestWithParam<std::pair<size_t, uint32_t>> {};
+class SAQStoredPrefixTest : public ::testing::TestWithParam<size_t> {};
 
 TEST_P(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
-    const auto [d, stored_code_bytes] = GetParam();
+    const auto d = GetParam();
     // The variance of real embeddings falls off over the principal components, which makes a
     // prefix worth more than the same bits over all of them
     TestUtils::TestData data;
@@ -894,7 +895,30 @@ TEST_P(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
     const PDX::SAQModel& model =
         dynamic_cast<PDX::PDXIndexSAQ&>(*index).GetSearcher().pdx_data.saq_model;
     ASSERT_TRUE(model.HasUnstoredChunks());
-    EXPECT_EQ(model.chunk_record_offsets[model.num_stored_chunks], stored_code_bytes);
+    EXPECT_EQ(model.chunk_record_offsets[model.num_stored_chunks], 2 * d / 8);
+
+    skmeans::SerialExecutor executor;
+    skmeans::VanillaAllocator allocator;
+    auto projected = PDX::SAQQuantizer::Fit(
+        data.train.data(), TestUtils::N_TRAIN, d, 2, TestUtils::SEED, executor, allocator, true
+    );
+    const auto width = model.num_stored_chunks * PDX::SAQ_CHUNK_SIZE;
+    ASSERT_EQ(projected.model.num_dimensions, width);
+    PDX::ADSamplingPruner projection(width, projected.rotation.get(), d);
+    std::stringstream rotation;
+    PDX::WriteRotation(rotation, projection);
+    PDX::StreamReader reader{rotation};
+    auto restored = PDX::ReadRotation(reader, allocator);
+    ASSERT_EQ(restored->num_dimensions, d);
+    ASSERT_EQ(restored->GetOutputDimensions(), width);
+    EXPECT_EQ(restored->GetMatrix(), projection.GetMatrix());
+
+    // The projected rows should have the same total variance as the fully rotated rows.
+    const Eigen::Map<const PDX::eigen_matrix_t> input(data.train.data(), TestUtils::N_TRAIN, d);
+    const PDX::eigen_matrix_t centered = input.rowwise() - input.colwise().mean();
+    const double energy = (centered * restored->GetMatrix()).cast<double>().squaredNorm();
+    const double full_energy = (centered * pruner.GetMatrix()).cast<double>().squaredNorm();
+    EXPECT_NEAR(energy / full_energy, 1.0, 1e-5);
 
     // Without the query in the rows' rotation and a row source there is nothing to rank on
     EXPECT_THROW(index->Search(data.queries.data(), TestUtils::KNN), std::logic_error);
@@ -928,6 +952,8 @@ TEST_P(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
     }
     recall /= static_cast<float>(TestUtils::N_QUERIES);
     EXPECT_GE(recall, saq4_recall - 0.01f);
+    // Reached only with the last estimate's margin for its code error
+    EXPECT_GE(recall, 0.97f);
     // Every row the prefix keeps is fetched, not the whole cluster
     EXPECT_GT(rows.num_fetched.load(), 0u);
     EXPECT_LT(rows.num_fetched.load(), 2 * TestUtils::N_QUERIES * TestUtils::N_TRAIN / 10);
@@ -936,10 +962,7 @@ TEST_P(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
 INSTANTIATE_TEST_SUITE_P(
     Dimensions,
     SAQStoredPrefixTest,
-    ::testing::Values(
-        std::make_pair(TestUtils::MAX_D, (6 + 4 + 2 + 1) * 64 / 8),
-        std::make_pair(size_t{448}, (6 + 4 + 2 + 1 + 1) * 64 / 8)
-    )
+    ::testing::Values(TestUtils::MAX_D, size_t{448})
 );
 
 TEST(RotationSerialization, UnknownKindThrows) {

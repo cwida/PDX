@@ -44,24 +44,21 @@ class ADSamplingPruner : public skmeans::ExecutorHolder, public skmeans::Allocat
     }
 
     ADSamplingPruner(
-        const uint32_t num_dimensions,
+        const uint32_t output_dimensions,
         const float* matrix_p,
-        const uint32_t matrix_rows,
+        const uint32_t num_dimensions,
         MemoryAllocator* allocator = nullptr
     )
         : num_dimensions(num_dimensions) {
-        if (matrix_rows != num_dimensions) {
-            throw std::invalid_argument(
-                "A rotation of " + std::to_string(num_dimensions) + " dimensions needs " +
-                std::to_string(num_dimensions) + " rows, got " + std::to_string(matrix_rows)
-            );
+        if (output_dimensions == 0 || num_dimensions < output_dimensions) {
+            throw std::invalid_argument("Invalid projection dimensions");
         }
         SetAllocator(allocator);
         ratios.resize(num_dimensions);
         for (size_t i = 0; i < num_dimensions; ++i) {
             ratios[i] = GetRatio(i);
         }
-        const size_t matrix_size = static_cast<size_t>(num_dimensions) * num_dimensions;
+        const size_t matrix_size = static_cast<size_t>(num_dimensions) * output_dimensions;
         matrix = skmeans::AllocateBuffer<float>(GetAllocator(), matrix_size);
         std::memcpy(matrix.get(), matrix_p, matrix_size * sizeof(float));
     }
@@ -96,8 +93,24 @@ class ADSamplingPruner : public skmeans::ExecutorHolder, public skmeans::Allocat
         }
     }
 
+    uint32_t GetOutputDimensions() const {
+        return matrix ? static_cast<uint32_t>(matrix.get_deleter().Size() / num_dimensions)
+                      : num_dimensions;
+    }
+
+    // Keep references held by existing Flat indexes valid across the first SAQ fit.
+    void SetRotation(skmeans::AllocatedBuffer<float> rotation) {
+        const auto size = rotation.get_deleter().Size();
+        if (!rotation || !size || !num_dimensions || size % num_dimensions ||
+            size / num_dimensions > num_dimensions) {
+            throw std::invalid_argument("Invalid projection dimensions");
+        }
+        fht_rotator.reset();
+        matrix = std::move(rotation);
+    }
+
     Eigen::Map<const matrix_t> GetMatrix() const {
-        return Eigen::Map<const matrix_t>(matrix.get(), num_dimensions, num_dimensions);
+        return Eigen::Map<const matrix_t>(matrix.get(), num_dimensions, GetOutputDimensions());
     }
 
     RotationKind GetRotationKind() const {
@@ -184,7 +197,7 @@ class ADSamplingPruner : public skmeans::ExecutorHolder, public skmeans::Allocat
         }
         // Single-threaded GEMMs over blocks of ROTATION_BLOCK_SIZE rows, run in parallel; fewer
         // rows are split evenly across the workers
-        const int dim = static_cast<int>(num_dimensions);
+        const int dim = static_cast<int>(GetOutputDimensions());
         const size_t n_workers = executor.NumWorkers();
         const size_t block_size = std::max<size_t>(
             1, std::min(skmeans::ROTATION_BLOCK_SIZE, (n + n_workers - 1) / n_workers)
@@ -199,14 +212,14 @@ class ADSamplingPruner : public skmeans::ExecutorHolder, public skmeans::Allocat
                     'N',
                     dim,
                     n_rows,
-                    dim,
+                    static_cast<int>(num_dimensions),
                     1.0f,
                     matrix.get(),
                     dim,
                     embeddings + row * num_dimensions,
-                    dim,
+                    static_cast<int>(num_dimensions),
                     0.0f,
-                    out_buffer + row * num_dimensions,
+                    out_buffer + row * static_cast<size_t>(dim),
                     dim
                 );
             }

@@ -60,6 +60,12 @@ index.delete(row_id_to_delete)
 
 Check our [examples](./examples/) for fully working examples in Python and our [benchmarks](./benchmarks) for fully working examples in C++. We support Flat (`float32`) and Quantized (`8-bit`, or SAQ at 3 or 4 bits per dimension) indexes, as well as the most common distance metrics. `IndexPDXIVFSAQ(bits=3)` is our smallest index, about 2.4× smaller than 8-bit. We recommend you always normalize your vectors when using SAQ.
 
+### Two-bit SAQ in C++
+
+For applications that keep the vectors separately, SAQ can prune with two bits per dimension and rank the survivors on LVQ8 rows fetched through `IRowSource`. The code budget rounds up to whole 64-dimensional chunks. For 768 dimensions the first 192 PCA components get 4 bits each, the next 384 get 2 bits and the last 192 get none. Up to 128 dimensions every component gets 4 bits.
+
+When fitting a shared rotation, pass `project_prefix = true` to `SAQQuantizer::Fit` to compute only the coded components. The fit scales the projection to preserve total sample variance. Use the model width for IVF and the input width for final ranking. The default rotation remains square.
+
 ## Installation
 
 ### Prerequisites

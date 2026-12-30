@@ -22,6 +22,12 @@ namespace PDX {
 // query is encoded once instead of once per index.
 class CentroidRankingQuery {
   public:
+    // A Flat index can share a search with projected centroids. Its query stays at full width.
+    const float* flat_query = nullptr;
+    static const float* FlatQuery(const CentroidRankingQuery* ranking, const float* query) {
+        return ranking && ranking->flat_query ? ranking->flat_query : query;
+    }
+
     // transformed_query: normalized if the index needs it, then rotated. centre: PCA_LVQ8's centre
     // (the SAQ indexes' model's rotated_mean); the other quantizations take none
     CentroidRankingQuery(

@@ -346,7 +346,7 @@ class PDXIndex : public IPDXIndex {
         : PDXIndex(config, external_pruner) {
         static_assert(Q == SAQ, "Only SAQ indexes take an SAQ model");
         if (external_pruner.GetRotationKind() != RotationKind::DENSE ||
-            external_pruner.num_dimensions != config.num_dimensions ||
+            external_pruner.GetOutputDimensions() != config.num_dimensions ||
             saq_model.num_dimensions != config.num_dimensions) {
             throw std::invalid_argument(
                 "PDXIndex: an SAQ index needs the fit's dense rotation and a model of its "

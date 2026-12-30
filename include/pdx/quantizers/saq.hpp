@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <ostream>
 #include <random>
 #include <stdexcept>
@@ -202,7 +203,8 @@ class SAQQuantizer : public Quantizer {
         uint32_t bits_per_dimension,
         uint32_t seed,
         ParallelExecutor& executor,
-        MemoryAllocator& allocator
+        MemoryAllocator& allocator,
+        bool project_prefix = false
     ) {
         if (num_dimensions < SAQ_MIN_DIMENSIONS) {
             throw std::invalid_argument(
@@ -214,7 +216,6 @@ class SAQQuantizer : public Quantizer {
         const size_t num_samples = std::min(num_embeddings, SAQ_FIT_SAMPLE_SIZE);
         SAQFit fit;
         SAQModel& model = fit.model;
-        model.num_dimensions = d;
         model.bits_per_dimension = bits_per_dimension;
 
         std::unique_ptr<double[]> mean_sum(new double[d]());
@@ -244,20 +245,25 @@ class SAQQuantizer : public Quantizer {
             basis.col(j) = solver.eigenvectors().col(d - 1 - j);
         }
 
-        uint32_t num_stored_chunks = 0;
-        if (bits_per_dimension < SAQ_MIN_BITS_PER_DIMENSION) {
-            num_stored_chunks = PlanStoredPrefix(model);
-        } else {
-            PlanSegments(eigenvalues.get(), bits_per_dimension, executor, model);
+        auto segments = bits_per_dimension < SAQ_MIN_BITS_PER_DIMENSION
+                            ? PlanStoredPrefix(d)
+                            : PlanSegments(eigenvalues.get(), d, bits_per_dimension, executor);
+        const uint32_t prefix = segments.back().end;
+        model.num_dimensions = project_prefix ? prefix : d;
+        if (prefix < model.num_dimensions) {
+            segments.push_back({prefix, d, 1, 0.0f}); // Only for calibration.
         }
+        model.num_segments = static_cast<uint32_t>(segments.size());
+        model.segments.reset(new SAQSegment[segments.size()]);
+        std::copy(segments.begin(), segments.end(), model.segments.get());
         model.ComputeChunks();
-        if (num_stored_chunks != 0) {
-            model.num_stored_chunks = num_stored_chunks;
-        }
+        model.num_stored_chunks = (prefix + SAQ_CHUNK_SIZE - 1) / SAQ_CHUNK_SIZE;
         ComputeSegmentScales(model, seed);
 
-        fit.rotation = skmeans::AllocateBuffer<float>(allocator, static_cast<size_t>(d) * d);
-        Eigen::Map<eigen_matrix_t> rotation(fit.rotation.get(), d, d);
+        fit.rotation = skmeans::AllocateBuffer<float>(
+            allocator, static_cast<size_t>(d) * model.num_dimensions
+        );
+        Eigen::Map<eigen_matrix_t> rotation(fit.rotation.get(), d, model.num_dimensions);
         for (uint32_t segment_idx = 0; segment_idx < model.num_segments; ++segment_idx) {
             const SAQSegment& segment = model.segments[segment_idx];
             const uint32_t length = segment.end - segment.start;
@@ -276,8 +282,17 @@ class SAQQuantizer : public Quantizer {
                 basis.middleCols(segment.start, length) * segment_rotation;
         }
 
-        model.rotated_mean.reset(new float[d]);
-        Eigen::Map<Eigen::RowVectorXf>(model.rotated_mean.get(), d).noalias() =
+        if (model.num_dimensions < d) {
+            // Match the total variance of the input without scaling each row and query.
+            const auto* values = eigenvalues.get();
+            const double retained = std::accumulate(values, values + prefix, 0.0);
+            if (retained > 0) {
+                const double total = std::accumulate(values + prefix, values + d, retained);
+                rotation *= static_cast<float>(std::sqrt(total / retained));
+            }
+        }
+        model.rotated_mean.reset(new float[model.num_dimensions]);
+        Eigen::Map<Eigen::RowVectorXf>(model.rotated_mean.get(), model.num_dimensions).noalias() =
             Eigen::Map<const Eigen::RowVectorXf>(mean.get(), d) * rotation;
         return fit;
     }
@@ -633,18 +648,32 @@ class SAQQuantizer : public Quantizer {
         return kappas;
     }
 
-    static void PlanSegments(
+    static std::vector<SAQSegment> PlanStoredPrefix(uint32_t d) {
+        const uint32_t n = (d + SAQ_CHUNK_SIZE - 1) / SAQ_CHUNK_SIZE;
+        std::vector<SAQSegment> segments;
+        const auto append = [&](uint32_t cut, uint32_t width) {
+            const uint32_t start = segments.empty() ? 0 : segments.back().end;
+            const uint32_t end = std::min(d, cut * SAQ_CHUNK_SIZE);
+            if (start < end) {
+                segments.push_back({start, end, width, 0.0f});
+            }
+        };
+        // 4 bits on the first quarter of the chunks, 2 on the middle and none on the last quarter,
+        // with quarters rounded up. Fewer than 3 chunks get 4 bits throughout.
+        const uint32_t quarter = n < 3 ? n : (n + 3) / 4;
+        append(quarter, 4);
+        append(n - quarter, 2);
+        return segments;
+    }
+
+    static std::vector<SAQSegment> PlanSegments(
         const double* eigenvalues,
+        uint32_t d,
         uint32_t bits_per_dimension,
-        ParallelExecutor& executor,
-        SAQModel& model
+        ParallelExecutor& executor
     ) {
-        const uint32_t d = model.num_dimensions;
         if (d < SAQ_DP_PLAN_MIN_DIMENSIONS) {
-            model.num_segments = 1;
-            model.segments.reset(new SAQSegment[1]);
-            model.segments[0] = {0, d, bits_per_dimension, 0.0f};
-            return;
+            return {{0, d, bits_per_dimension, 0.0f}};
         }
         // They depend on no input: computed once per process
         static const std::array<double, SAQ_MAX_CODE_WIDTH + 1> kappas =
@@ -735,62 +764,20 @@ class SAQQuantizer : public Quantizer {
                 std::to_string(bits_per_dimension) + " bits per dimension: use more bits"
             );
         }
-        uint32_t num_segments = 0;
-        for (int cut = static_cast<int>(num_cuts) - 1, units = best_units; cut > 0;
-             ++num_segments) {
-            const size_t cell = at(static_cast<size_t>(cut), units);
-            cut = previous_cut[cell];
-            units = previous_units[cell];
-        }
-        model.num_segments = num_segments;
-        model.segments.reset(new SAQSegment[num_segments]);
-        int cut = static_cast<int>(num_cuts) - 1;
-        int units = best_units;
-        for (uint32_t segment_idx = num_segments; segment_idx-- > 0;) {
-            const size_t cell = at(static_cast<size_t>(cut), units);
-            model.segments[segment_idx] = {
-                cuts[previous_cut[cell]],
-                cuts[cut],
-                static_cast<uint32_t>(previous_width[cell]),
-                0.0f
-            };
-            cut = previous_cut[cell];
-            units = previous_units[cell];
-        }
-    }
-
-    // Below SAQ_MIN_BITS_PER_DIMENSION: the prefix widths (SAQ_PREFIX_CODE_WIDTHS, or with fewer
-    // than SAQ_PREFIX_MIN_CHUNKS chunks SAQ_SHORT_PREFIX_CODE_WIDTHS) stretched over the chunks,
-    // each chunk taking the width at its middle: 768 dimensions get 6, 4, 2 and 1 bits on 128 each
-    // and nothing on the last 256, 128 dimensions 4 and 1 bits on 64 each. The chunks from the
-    // first of width 0 are one 1-bit segment that the index does not store. Returns the stored
-    // chunks, or 0 if every chunk is stored.
-    static uint32_t PlanStoredPrefix(SAQModel& model) {
-        const uint32_t d = model.num_dimensions;
-        const uint32_t num_chunks = (d + SAQ_CHUNK_SIZE - 1) / SAQ_CHUNK_SIZE;
-        const bool is_short = num_chunks < SAQ_PREFIX_MIN_CHUNKS;
-        const uint32_t* widths = is_short ? SAQ_SHORT_PREFIX_CODE_WIDTHS : SAQ_PREFIX_CODE_WIDTHS;
-        const uint32_t num_widths =
-            is_short ? std::size(SAQ_SHORT_PREFIX_CODE_WIDTHS) : std::size(SAQ_PREFIX_CODE_WIDTHS);
         std::vector<SAQSegment> segments;
-        uint32_t chunk = 0;
-        for (; chunk < num_chunks; ++chunk) {
-            const uint32_t width = widths[(2 * chunk + 1) * num_widths / (2 * num_chunks)];
-            if (width == 0) {
-                segments.push_back({chunk * SAQ_CHUNK_SIZE, d, 1, 0.0f});
-                break;
-            }
-            const uint32_t end = std::min(d, (chunk + 1) * SAQ_CHUNK_SIZE);
-            if (!segments.empty() && segments.back().width == width) {
-                segments.back().end = end;
-            } else {
-                segments.push_back({chunk * SAQ_CHUNK_SIZE, end, width, 0.0f});
-            }
+        for (int cut = static_cast<int>(num_cuts) - 1, units = best_units; cut > 0;) {
+            const size_t cell = at(static_cast<size_t>(cut), units);
+            segments.push_back(
+                {cuts[previous_cut[cell]],
+                 cuts[cut],
+                 static_cast<uint32_t>(previous_width[cell]),
+                 0.0f}
+            );
+            cut = previous_cut[cell];
+            units = previous_units[cell];
         }
-        model.num_segments = static_cast<uint32_t>(segments.size());
-        model.segments.reset(new SAQSegment[segments.size()]);
-        std::copy(segments.begin(), segments.end(), model.segments.get());
-        return chunk < num_chunks ? chunk : 0;
+        std::reverse(segments.begin(), segments.end());
+        return segments;
     }
 };
 
@@ -848,8 +835,9 @@ class SAQQuery {
     // query: in the rotation of the rows IRowSource::FetchRows gives, normalized if the index is.
     // Needed when the index stores a prefix of its chunks (SAQModel::HasUnstoredChunks): the
     // fetched rows are ranked on it in int8
-    void SetFetchedRowsQuery(const float* query) {
-        fetched_rows_query = std::make_unique<LVQInt8Query>(query, num_dimensions);
+    void SetFetchedRowsQuery(const float* query, uint32_t dimensions = 0) {
+        fetched_rows_query =
+            std::make_unique<LVQInt8Query>(query, dimensions ? dimensions : num_dimensions);
     }
     const LVQInt8Query* GetFetchedRowsQuery() const { return fetched_rows_query.get(); }
 
