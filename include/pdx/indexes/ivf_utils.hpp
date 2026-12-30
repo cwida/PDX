@@ -1134,11 +1134,12 @@ class IVFUtils : public skmeans::AllocatorHolder {
                         encoded.get()
                     );
                     quantizer.DecodeEmbedding(encoded.get(), model, decoded.get());
-                    for (uint32_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+                    for (uint32_t chunk_idx = 1; chunk_idx < num_chunks; ++chunk_idx) {
                         const uint32_t first_dimension = chunk_idx * SAQ_CHUNK_SIZE;
                         const uint32_t last_dimension =
                             std::min(first_dimension + SAQ_CHUNK_SIZE, d);
                         float dot = 0.0f;
+                        PDX_VECTORIZE_LOOP
                         for (uint32_t j = first_dimension; j < last_dimension; ++j) {
                             dot += query_residual[j] * (decoded[j] - model.rotated_mean[j]);
                         }
