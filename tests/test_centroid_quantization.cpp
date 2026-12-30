@@ -116,6 +116,54 @@ TEST(LVQQuantizerTest, ConstantEmbeddingDequantizesExactly) {
     ExpectConstantEmbeddingDequantizesExactly<4>();
 }
 
+TEST(LVQQuantizerTest, PreservesRotation) {
+    constexpr size_t d = 64;
+    constexpr float tolerance = 0.01f;
+    std::vector<float> input(d), decoded(d);
+    for (size_t i = 0; i < d; ++i) {
+        input[i] = static_cast<float>(i * i % 37) - 13.0f;
+    }
+    std::vector<uint8_t> bytes(1 + PDX::LVQRecord::GetRecordSize(d));
+    PDX::LVQ8Codec(d).Encode(input.data(), bytes.data() + 1);
+    const PDX::LVQRecord record(bytes.data() + 1);
+    // Codes from a QVEC8 record written before the codec moved to PDX.
+    const uint8_t expected[] = {0xA5, 0x6F, 0xB9, 0x66, 0xA2, 0xAC, 0xAE, 0x8F};
+    EXPECT_TRUE(std::equal(std::begin(expected), std::end(expected), record.codes));
+    PDX::LVQ8Codec(d).Decode(record, decoded.data());
+    float error = 0.0f;
+    float norm = 0.0f;
+    for (size_t i = 0; i < d; ++i) {
+        const auto diff = input[i] - decoded[i];
+        error += diff * diff;
+        norm += input[i] * input[i];
+    }
+    EXPECT_LT(error, tolerance * tolerance * norm);
+}
+
+TEST(LVQQuantizerTest, ScoresStoredCodes) {
+    constexpr float tolerance = 1e-5f;
+    for (size_t d : {8, 100, 128, 768}) {
+        SCOPED_TRACE(d);
+        const auto vectors = skmeans::GenerateRandomVectors(2, d, -1.0f, 1.0f, 42);
+        PDX::LVQ8Codec codec(d);
+        std::vector<uint8_t> bytes(PDX::LVQRecord::GetRecordSize(d));
+        codec.Encode(vectors.data(), bytes.data());
+        const PDX::LVQRecord record(bytes.data());
+        std::vector<float> decoded(d), rotated(d);
+        codec.Decode(record, decoded.data());
+        const auto query = vectors.data() + d;
+        codec.Rotate(query, rotated.data());
+        const PDX::LVQFloatQuery prepared(rotated.data(), d);
+        const auto dot = prepared.ComputeDot(codec.quantizer, record);
+        const auto expected = std::inner_product(decoded.begin(), decoded.end(), query, 0.0f);
+        const auto scale = prepared.squared_norm + record.params.dequantized_squared_norm;
+        EXPECT_NEAR(dot, expected, tolerance * scale);
+        EXPECT_NEAR(
+            prepared.ComputeL2SQ(codec.quantizer, record), scale - 2 * expected, tolerance * scale
+        );
+    }
+}
+
 template <uint8_t BIT_WIDTH>
 void ExpectInt8QueryDistanceWithinItsBound() {
     for (size_t d : {1, 7, 16, 33, 128, 384}) {

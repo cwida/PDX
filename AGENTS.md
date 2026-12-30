@@ -209,6 +209,8 @@ choice. Suggest an update when a rule here or a comment has gone stale.
 
 - Stored once, in `PDXIndexConfig::centroid_quantization` (F32, LVQ8, LVQ4, PCA_LVQ8); no float copy is kept. The
   tree's L0 stays F32 and Flat ignores the setting.
+- Standalone LVQ8 rows and centroids share the LVQRecord layout. The fixed rotation of LVQ8Codec is part of
+  the standalone record format. Keep its signs and dimension rule stable across platforms.
 - PCA_LVQ8 (SAQ only) is LVQ8 around the SAQ mean.
 - Ranking uses an int8 query (`ComputeApproximateDistancesToCentroids`); `Append`'s nearest centroid and the split's
   neighbour search use exact distances to the decoded centroids.

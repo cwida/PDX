@@ -3,9 +3,12 @@
 #include "pdx/common.hpp"
 #include "pdx/distance_computers/base_computers.hpp"
 #include "pdx/quantizers/scalar.hpp"
+#include "superkmeans/pdx/fht_block_rotator.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <vector>
 
 namespace PDX {
 
@@ -13,6 +16,54 @@ struct LVQParams {
     float quantization_base;
     float quantization_step;
     float dequantized_squared_norm;
+};
+
+static_assert(sizeof(LVQParams) == 12, "LVQ records store three floats before the codes");
+
+// A view of a possibly unaligned record. The caller owns the codes.
+struct LVQRecord {
+    explicit LVQRecord(const uint8_t* record) : codes(record + sizeof(LVQParams)) {
+        std::memcpy(&params, record, sizeof(params));
+    }
+
+    static constexpr size_t GetRecordSize(size_t code_bytes) {
+        return sizeof(LVQParams) + code_bytes;
+    }
+
+    template <class QUANTIZER>
+    static LVQParams Encode(const QUANTIZER& quantizer, const float* values, uint8_t* record) {
+        const auto params = quantizer.QuantizeEmbedding(values, record + sizeof(LVQParams));
+        std::memcpy(record, &params, sizeof(params));
+        return params;
+    }
+
+    LVQParams params;
+    const uint8_t* codes;
+};
+
+// Borrows the query in the same coordinate system as the codes.
+struct LVQFloatQuery {
+    LVQFloatQuery(const float* values, size_t num_dimensions) : values(values) {
+        PDX_VECTORIZE_LOOP
+        for (size_t i = 0; i < num_dimensions; ++i) {
+            sum += values[i];
+            squared_norm += values[i] * values[i];
+        }
+    }
+
+    template <class QUANTIZER>
+    float ComputeDot(const QUANTIZER& quantizer, const LVQRecord& record) const {
+        return quantizer.ComputeDot(values, sum, record.codes, record.params);
+    }
+
+    template <class QUANTIZER>
+    float ComputeL2SQ(const QUANTIZER& quantizer, const LVQRecord& record) const {
+        return quantizer.ComputeL2SQ(values, sum, squared_norm, record.codes, record.params);
+    }
+
+    const float* values;
+    float sum = 0.0f;
+    float squared_norm = 0.0f;
 };
 
 // A search query quantized to int8 for the LVQ centroid kernels: value ~ scale * code, with
@@ -140,10 +191,9 @@ class LVQQuantizer : public Quantizer {
         }
     }
 
-    float ComputeL2SQ(
+    float ComputeDot(
         const float* PDX_RESTRICT query,
         const float query_sum,
-        const float query_squared_norm,
         const uint8_t* PDX_RESTRICT codes,
         const LVQParams& params
     ) const {
@@ -157,8 +207,18 @@ class LVQQuantizer : public Quantizer {
                 query, codes, num_dimensions
             );
         }
+        return params.quantization_base * query_sum + params.quantization_step * dot;
+    }
+
+    float ComputeL2SQ(
+        const float* PDX_RESTRICT query,
+        const float query_sum,
+        const float query_squared_norm,
+        const uint8_t* PDX_RESTRICT codes,
+        const LVQParams& params
+    ) const {
         return query_squared_norm + params.dequantized_squared_norm -
-               2.0f * (params.quantization_base * query_sum + params.quantization_step * dot);
+               2.0f * ComputeDot(query, query_sum, codes, params);
     }
 
     // ComputeL2SQ with the query's dot to the codes taken in int8. The codes must be readable for
@@ -185,6 +245,67 @@ class LVQQuantizer : public Quantizer {
                2.0f * (params.quantization_base * query.GetSum() +
                        params.quantization_step * query.GetScale() * static_cast<float>(dot));
     }
+};
+
+// Standalone rows use a fixed rotation. Index rotations depend on the platform and the index.
+class LVQ8Codec {
+  public:
+    explicit LVQ8Codec(size_t num_dimensions)
+        : num_dimensions(num_dimensions), quantizer(num_dimensions) {
+        if (num_dimensions >= skmeans::FHT_BLOCK_MIN_DIMS &&
+            num_dimensions <= skmeans::FHT_BLOCK_MAX_DIMS &&
+            num_dimensions % skmeans::FHT_BLOCK_DIM_MULTIPLE == 0) {
+            const auto d = static_cast<uint32_t>(num_dimensions);
+            rotator = std::make_unique<skmeans::FhtBlockRotator>(d, RotationSigns(d));
+        }
+    }
+
+    LVQParams Encode(const float* values, uint8_t* record) {
+        if (rotator) {
+            if (!rotated) {
+                rotated.reset(new float[num_dimensions]);
+            }
+            Rotate(values, rotated.get());
+            values = rotated.get();
+        }
+        return LVQRecord::Encode(quantizer, values, record);
+    }
+
+    void Decode(const LVQRecord& record, float* output) const {
+        quantizer.DequantizeEmbedding(record.codes, record.params, output);
+        if (rotator) {
+            rotator->Unrotate(output, output, 1);
+        }
+    }
+
+    void Rotate(const float* values, float* output) const {
+        if (rotator) {
+            rotator->Rotate(values, output, 1);
+        } else if (values != output) {
+            std::memcpy(output, values, num_dimensions * sizeof(float));
+        }
+    }
+
+    const size_t num_dimensions;
+    const LVQQuantizer<8> quantizer;
+
+  private:
+    // The SplitMix64 sequence and seed are part of the stored format.
+    static std::vector<uint8_t> RotationSigns(uint32_t num_dimensions) {
+        std::vector<uint8_t> signs(skmeans::FhtBlockRotator::PackedSignsSize(num_dimensions));
+        uint64_t state = 0x5145564338ULL;
+        for (auto& byte : signs) {
+            state += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = state;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            byte = static_cast<uint8_t>(z ^ (z >> 31));
+        }
+        return signs;
+    }
+
+    std::unique_ptr<skmeans::FhtBlockRotator> rotator;
+    std::unique_ptr<float[]> rotated;
 };
 
 } // namespace PDX
