@@ -599,7 +599,8 @@ class IVFUtils : public skmeans::AllocatorHolder {
         const float sampling_fraction = 0.0f,
         const uint32_t kmeans_iters = 8,
         const bool hierarchical_indexing = true,
-        const bool use_superkmeans_pruning = true
+        const bool use_superkmeans_pruning = true,
+        const SortedClusters* sorted_clusters = nullptr
     ) const {
         PDX_PROFILE_SCOPE("ComputeKMeans");
         assert(num_embeddings >= 1);
@@ -607,6 +608,28 @@ class IVFUtils : public skmeans::AllocatorHolder {
         assert(num_clusters >= 1);
 
         auto result = KMeansResult(num_clusters);
+        if (sorted_clusters) {
+            const auto& centers = sorted_clusters->centroids;
+            const auto& lengths = sorted_clusters->lengths;
+            const auto size = static_cast<size_t>(num_clusters) * num_dimensions;
+            if (!centers || !lengths || centers.get_deleter().Size() != size ||
+                lengths.get_deleter().Size() != num_clusters ||
+                std::accumulate(lengths.get(), lengths.get() + num_clusters, uint64_t(0)) !=
+                    num_embeddings) {
+                throw std::invalid_argument(
+                    "Sorted clusters do not match the input dimensions or row count"
+                );
+            }
+            result.centroids.assign(centers.get(), centers.get() + size);
+            size_t offset = 0;
+            for (size_t i = 0; i < num_clusters; i++) {
+                auto& rows = result.assignments[i];
+                rows.resize(lengths[i]);
+                std::iota(rows.begin(), rows.end(), offset);
+                offset += rows.size();
+            }
+            return result;
+        }
 
         if (num_clusters == 1) {
             result.centroids = std::vector<float>(embeddings, embeddings + num_dimensions);

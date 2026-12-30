@@ -3,6 +3,7 @@
 #include "pdx/common.hpp"
 #include "superkmeans/hierarchical_superkmeans.h"
 #include "superkmeans/two_means.h"
+#include <algorithm>
 #include <vector>
 
 namespace PDX {
@@ -23,6 +24,21 @@ struct KMeansResult {
     static constexpr size_t MIN_EMBEDDINGS_TO_SAMPLE = 30720;
 
     explicit KMeansResult(uint32_t num_clusters) : assignments(num_clusters) {}
+};
+
+// Rows follow the cluster order of the original k-means result.
+struct SortedClusters {
+    skmeans::AllocatedBuffer<float> centroids;
+    skmeans::AllocatedBuffer<uint32_t> lengths;
+
+    SortedClusters(const KMeansResult& groups, MemoryAllocator& allocator)
+        : centroids(skmeans::AllocateBuffer<float>(allocator, groups.centroids.size())),
+          lengths(skmeans::AllocateBuffer<uint32_t>(allocator, groups.assignments.size())) {
+        std::copy(groups.centroids.begin(), groups.centroids.end(), centroids.get());
+        for (size_t i = 0; i < groups.assignments.size(); i++) {
+            lengths[i] = static_cast<uint32_t>(groups.assignments[i].size());
+        }
+    }
 };
 
 } // namespace PDX

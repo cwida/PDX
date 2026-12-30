@@ -688,9 +688,13 @@ class PDXIndex : public IPDXIndex {
     void BuildIndex(
         const size_t* const row_ids,
         const float* const embeddings,
-        const size_t num_embeddings
+        const size_t num_embeddings,
+        const SortedClusters* sorted_clusters = nullptr
     ) {
         PDX_PROFILE_SCOPE("BuildIndex");
+        if (sorted_clusters && !config.is_data_transformed) {
+            throw std::invalid_argument("Sorted clusters require transformed input");
+        }
         config.ValidateNumEmbeddings(num_embeddings);
         skmeans::ParallelSection parallel_section(GetExecutor());
         const IVFUtils ivf_utils(GetExecutor(), &GetAllocator());
@@ -798,7 +802,8 @@ class PDXIndex : public IPDXIndex {
             config.kmeans_iters,
             config.hierarchical_indexing,
             // SuperKMeans' pruning needs a random rotation, and SAQ's starts with a PCA
-            /*use_superkmeans_pruning=*/Q != PDX::SAQ
+            /*use_superkmeans_pruning=*/Q != PDX::SAQ,
+            sorted_clusters
         );
         if (config.max_cluster_size > 0) {
             ivf_utils.SplitClustersAboveMaxClusterSize(

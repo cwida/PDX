@@ -155,6 +155,25 @@ size_t ExpectEvaluatorMatchesClusters(const PDX::PDXIndexU8& index) {
     return ExpectEvaluatorMatchesClustersAtStep(index, 3);
 }
 
+TEST(RowIdMapping, BuildFromSortedClusters) {
+    auto config = MakeConfig(false);
+    config.num_clusters = 2;
+    config.is_data_transformed = true;
+    PDX::PDXIndexU8 index(config);
+    const auto data = TestUtils::LoadTestData(D);
+    const size_t ids[] = {4, 1, 3, 0, 2};
+    PDX::KMeansResult groups(2);
+    groups.centroids.assign(data.train.begin(), data.train.begin() + 2 * D);
+    groups.assignments = {{4, 1}, {3, 0, 2}};
+    skmeans::VanillaAllocator allocator;
+    const PDX::SortedClusters sorted(groups, allocator);
+    index.BuildIndex(ids, data.train.data(), 5, &sorted);
+    EXPECT_EQ(index.GetClusterRowIds(0), (std::vector<uint32_t>{4, 1}));
+    EXPECT_EQ(index.GetClusterRowIds(1), (std::vector<uint32_t>{3, 0, 2}));
+    EXPECT_EQ(CountRowsAtTheirMappedSlot(index, 5), 5);
+    EXPECT_THROW(index.BuildIndex(ids, data.train.data(), 4, &sorted), std::invalid_argument);
+}
+
 TEST(RowIdMapping, EvaluatorSelectsAndCountsThePassingRows) {
     const auto data = TestUtils::LoadTestData(D);
     for (const bool expect_appends : {true, false}) {

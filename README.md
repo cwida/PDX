@@ -74,6 +74,10 @@ For applications that keep the vectors separately, SAQ can prune with two bits p
 
 When fitting a shared rotation, pass `project_prefix = true` to `SAQQuantizer::Fit` to compute only the coded components. The fit scales the projection to preserve total sample variance. Use the model width for IVF and the input width for final ranking. The default rotation remains square.
 
+### Reusing k-means in C++
+
+When writing transformed rows in cluster order, keep `SortedClusters(groups, allocator)` from the `ComputeKMeans` result. Pass its address as the fourth argument to `PDXIndex::BuildIndex` with the same projection, cluster count and row order. PDX reconstructs membership from the lengths and uses the saved centroids. The caller verifies the input rows and keeps the allocator alive for the lifetime of the saved clusters.
+
 ## Installation
 
 ### Prerequisites
