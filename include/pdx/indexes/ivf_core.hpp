@@ -3,12 +3,14 @@
 #include "pdx/common.hpp"
 #include "pdx/indexes/centroids.hpp"
 #include "pdx/indexes/cluster.hpp"
+#include "pdx/quantizers/lvq.hpp"
 #include "pdx/quantizers/saq.hpp"
 #include "pdx/utils.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <ostream>
@@ -30,6 +32,21 @@ class IClusterSource {
     virtual bool IsClusterCached(uint32_t /*cluster_id*/) const { return false; }
     virtual const char* AcquireSketch(uint32_t /*cluster_id*/) { return nullptr; }
     virtual void ReleaseSketch(uint32_t /*cluster_id*/) {}
+};
+
+// The rows of an SAQ index that stores a prefix of its chunks (SAQModel::HasUnstoredChunks): a
+// search ranks the rows that survive the prefix on them. FetchRows gives their LVQ8 codes (not
+// normalized), in the rotation of the search's
+// SAQQuery::GetFetchedRowsQuery; row_ids are as the index stores them. Called concurrently.
+class IRowSource {
+  public:
+    // Takes row i of row_ids: its LVQ8 parameters and codes, valid during the call
+    using RowFunction =
+        std::function<void(size_t i, const LVQParams& params, const uint8_t* codes)>;
+
+    virtual ~IRowSource() = default;
+    // Calls row for each row of row_ids the source still holds
+    virtual void FetchRows(const uint32_t* row_ids, size_t count, const RowFunction& row) = 0;
 };
 
 template <Quantization Q>
@@ -299,9 +316,14 @@ class IVF : public skmeans::AllocatorHolder {
         }
     }
 
+    // As SaveToStream writes a cluster: SAQ with its stored chunks only
     [[nodiscard]] uint64_t GetClusterDataSizeInBytes(const uint32_t num_embeddings) const {
+        size_t values_per_embedding = GetValuesPerEmbedding();
+        if constexpr (Q == Quantization::SAQ) {
+            values_per_embedding = saq_model.GetEncodedEmbeddingSize(saq_model.num_stored_chunks);
+        }
         return static_cast<uint64_t>(num_embeddings) *
-               (GetValuesPerEmbedding() * sizeof(data_t) + sizeof(uint32_t));
+               (values_per_embedding * sizeof(data_t) + sizeof(uint32_t));
     }
 
     [[nodiscard]] uint64_t GetPagedDataSizeInBytes() const {
@@ -383,7 +405,15 @@ class IVF : public skmeans::AllocatorHolder {
                 reinterpret_cast<const char*>(cluster.indices.get()),
                 static_cast<std::streamsize>(sizeof(uint32_t) * cluster.num_embeddings)
             );
-            cluster.SavePDXData(out);
+            if constexpr (Q == Quantization::SAQ) {
+                cluster.SavePDXData(
+                    out,
+                    saq_model.num_stored_chunks,
+                    saq_model.GetNumSegments(saq_model.num_stored_chunks)
+                );
+            } else {
+                cluster.SavePDXData(out);
+            }
         }
     }
 
@@ -456,6 +486,13 @@ class IVF : public skmeans::AllocatorHolder {
     // Returns where it stopped, from the start of the cluster data.
     template <class Reader>
     uint64_t LoadClusterData(Reader& reader) {
+        if constexpr (Q == Quantization::SAQ) {
+            if (saq_model.HasUnstoredChunks()) {
+                throw std::runtime_error(
+                    "A PDX index that stores a prefix of its SAQ chunks can only be paged"
+                );
+            }
+        }
         std::vector<uint32_t> clusters_in_stream_order(num_clusters);
         std::iota(clusters_in_stream_order.begin(), clusters_in_stream_order.end(), 0);
         std::sort(

@@ -2,8 +2,9 @@
 
 PDX is a C++17 library, with Python bindings, for IVF vector search over the PDX layout: each cluster
 stores its vectors dimension by dimension, so a search can drop a candidate after reading a few of its dimensions.
-Callers pass `float32`; an index stores `F32`, `U8` (8-bit scalar) or `SAQ` (3 or 4 bits per dimension). DuckIR, the
-main consumer, keeps one index per DuckDB row group on one shared rotation: API and stream changes reach it.
+Callers pass `float32`. An index stores `F32`, `U8` or `SAQ`. At two bits per dimension, SAQ prunes on
+a prefix and ranks survivors on rows fetched through `IRowSource`. DuckIR shares one rotation across its
+row-group indexes.
 
 - Using PDX from C++ or Python, the layout's idea: README.md and the paper (https://arxiv.org/html/2503.04422).
 - Toolchains, CMake knobs, BLAS: INSTALL.md. Benchmarks and their datasets: BENCHMARKING.md, examples/README.md.
@@ -129,7 +130,7 @@ choice. Suggest an update when a rule here or a comment has gone stale.
 - Cursors and `FilteredSearch` ignore the tree's L0: they rank every leaf, so a tree cursor is a vanilla search.
 - Indexes share one rotation through the `(config, ADSamplingPruner&)` constructors and `is_data_transformed`.
 - The rotation is FHT when `skmeans::UsesFhtRotation(d)`, else a dense matrix; the threshold is platform-dependent, so
-  a loader reads the kind (`GetRotationKind`) and never derives it from d. The `(d, matrix, d)` constructor is dense.
+  a loader reads the kind (`GetRotationKind`) and never derives it from d. Dense matrices take input and output dimensions. Only rectangular matrices store a second width in the file.
 
 ### Search and cursors
 
@@ -180,18 +181,26 @@ choice. Suggest an update when a rule here or a comment has gone stale.
 
 ### SAQ (`PDXIndex<SAQ>`, `quantizers/saq.hpp`)
 
-- Codes the residual to one global mean in PCA space (the rotation T starts with a PCA). The plan depends on d:
-  vanilla RaBitQ below `SAQ_DP_PLAN_MIN_DIMENSIONS`, a DP over segment widths from there, and a forced 8-bit U8 head
-  from `SAQ_PDX_U8_HEAD_MIN_DIMENSIONS`. A head of any other width is stored and scanned as a record.
+- SAQ codes residuals to a global mean in PCA space. At 2 bits the chunk count alone sets the widths.
+  `PlanStoredPrefix` gives the first quarter of the chunks 4 bits, the middle 2 and the last quarter none
+  (quarters rounded up), and 4 bits throughout below 3 chunks. A partial chunk counts as a whole one.
+- At 3 and 4 bits use RaBitQ below `SAQ_DP_PLAN_MIN_DIMENSIONS` and dynamic programming from there. From
+  `SAQ_PDX_U8_HEAD_MIN_DIMENSIONS` the first chunk uses the PDX U8 layout.
+- With `project_prefix`, `SAQQuantizer::Fit` projects only the coded components and scales the matrix to
+  preserve total sample variance. The default keeps a square rotation and calibrates on the full input.
+- A search that ranks fetched rows keeps a row whose last stored estimate exceeds the k-th distance by up to one
+  standard deviation of its code error, computed per query from the chunk widths (`SAQ_CODE_ERROR`).
 - T is not a random rotation, so k-means runs with `use_superkmeans_pruning = false`, and cluster sketches live in a
   further rotated domain (`ClusterSketchRotation`), drawn at `BuildIndex`, saved, never redrawn on load.
 - The bits per dimension budget the codes only: a row's factors (layout in `saq.hpp`) are on top.
 - `saq_codes_around_leaf_centroids` codes rows around their cluster's centroid: they never split, merge or move.
   `ReencodeAroundLeafCentroids` converts a global index.
 - `FindBestScale` (exact extended RaBitQ) runs only in the fit; per-row encoding uses the small scale grid.
-- The pruning bound's ε is calibrated on data jointly over the cutoffs: `saq_pruning_significance` is the chance a
-  neighbour exceeds any margin. `Append`/`BulkAppend` recalibrate once the live rows reach
-  `SAQ_RECALIBRATION_GROWTH_FACTOR` times `num_embeddings_at_calibration`.
+- Calibrate the cutoffs before the final modeled chunk jointly at `saq_pruning_significance`. When ranking
+  fetched rows, the final chunk allows `8 * ||q - mean||² / d`, with d the model width. A scan that stops
+  before that chunk uses the calibrated cutoff. The final serialized epsilon slot is unused.
+- `Append` and `BulkAppend` recalibrate once the live rows reach `SAQ_RECALIBRATION_GROWTH_FACTOR` times
+  `num_embeddings_at_calibration`.
 - An SAQ index on an external pruner or on transformed data needs the shared model (`PDXIndex(config, pruner,
   model)`); without one it throws.
 - The scans read and write up to `SAQ_SCAN_PADDING` lanes past the last vector: size their buffers for it.
@@ -200,6 +209,8 @@ choice. Suggest an update when a rule here or a comment has gone stale.
 
 - Stored once, in `PDXIndexConfig::centroid_quantization` (F32, LVQ8, LVQ4, PCA_LVQ8); no float copy is kept. The
   tree's L0 stays F32 and Flat ignores the setting.
+- Standalone LVQ8 rows and centroids share the LVQRecord layout. The fixed rotation of LVQ8Codec is part of
+  the standalone record format. Keep its signs and dimension rule stable across platforms.
 - PCA_LVQ8 (SAQ only) is LVQ8 around the SAQ mean.
 - Ranking uses an int8 query (`ComputeApproximateDistancesToCentroids`); `Append`'s nearest centroid and the split's
   neighbour search use exact distances to the decoded centroids.

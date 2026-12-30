@@ -1,7 +1,9 @@
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <random>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -9,6 +11,7 @@
 
 #include "pdx/indexes/ivf_tree.hpp"
 #include "pdx/indexes/ivf_vanilla.hpp"
+#include "pdx/quantizers/lvq.hpp"
 #include "test_utils.hpp"
 
 namespace {
@@ -785,6 +788,10 @@ TEST(RotationSerialization, RoundTripRotatesIdentically) {
         ASSERT_EQ(pruner.GetRotationKind(), kind);
         std::stringstream stream;
         PDX::WriteRotation(stream, pruner);
+        if (kind == PDX::RotationKind::DENSE) {
+            // Standalone files have no version. Square matrices have only one dimension field.
+            EXPECT_EQ(stream.str().size(), 1 + sizeof(uint32_t) + sizeof(float) * d * d);
+        }
         PDX::StreamReader reader{stream};
         const auto loaded = PDX::ReadRotation(reader, allocator);
         EXPECT_EQ(loaded->GetRotationKind(), kind);
@@ -798,6 +805,165 @@ TEST(RotationSerialization, RoundTripRotatesIdentically) {
         EXPECT_EQ(std::memcmp(expected.data(), actual.data(), n * d * sizeof(float)), 0);
     }
 }
+
+// The test rows in LVQ8, as DuckIR keeps them in the table, by row id
+class LVQ8RowSource : public PDX::IRowSource {
+  public:
+    LVQ8RowSource(const float* rows, size_t num_rows, uint32_t d)
+        : d(d), params(num_rows), codes(num_rows * d) {
+        const PDX::LVQQuantizer<8> quantizer(d);
+        for (size_t i = 0; i < num_rows; ++i) {
+            params[i] = quantizer.QuantizeEmbedding(rows + i * d, &codes[i * d]);
+        }
+    }
+
+    void FetchRows(const uint32_t* row_ids, size_t count, const RowFunction& row) override {
+        for (size_t i = 0; i < count; ++i) {
+            row(i, params[row_ids[i]], &codes[static_cast<size_t>(row_ids[i]) * d]);
+        }
+        num_fetched.fetch_add(count);
+    }
+
+    std::atomic<size_t> num_fetched{0};
+
+  private:
+    uint32_t d;
+    std::vector<PDX::LVQParams> params;
+    std::vector<uint8_t> codes;
+};
+
+std::vector<PDX::KNNCandidate> SearchWithFetchedRows(
+    const PDX::IPDXIndex& index,
+    const float* query
+) {
+    auto saq_query = index.CreateSAQQuery(query);
+    saq_query->SetFetchedRowsQuery(query);
+    PDX::TopKHeap top_k_heap;
+    auto cursor = index.BeginIterativeSearch(
+        query,
+        TestUtils::KNN,
+        top_k_heap,
+        nullptr,
+        /*is_query_transformed=*/false,
+        /*clusters_access_order=*/nullptr,
+        /*ranking_query=*/nullptr,
+        /*sketch_query_table=*/nullptr,
+        saq_query.get()
+    );
+    while (!cursor->Done()) {
+        cursor->Next(index.GetNumClusters());
+    }
+    return PDX::BuildResultSetFromHeap(TestUtils::KNN, top_k_heap.heap);
+}
+
+class SAQStoredPrefixTest : public ::testing::TestWithParam<size_t> {};
+
+TEST_P(SAQStoredPrefixTest, SearchesRankPrefixSurvivorsOnFetchedRows) {
+    const auto d = GetParam();
+    // The variance of real embeddings falls off over the principal components, which makes a
+    // prefix worth more than the same bits over all of them
+    TestUtils::TestData data;
+    std::mt19937 generator(TestUtils::SEED);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    for (auto* rows : {&data.train, &data.queries}) {
+        rows->resize((rows == &data.train ? TestUtils::N_TRAIN : TestUtils::N_QUERIES) * d);
+        for (size_t i = 0; i < rows->size(); ++i) {
+            (*rows)[i] = normal(generator) * std::pow(0.99f, static_cast<float>(i % d));
+        }
+    }
+    const auto gt = TestUtils::ComputeBruteForceKNN(
+        data.train.data(),
+        data.queries.data(),
+        TestUtils::N_TRAIN,
+        TestUtils::N_QUERIES,
+        d,
+        TestUtils::KNN
+    );
+    const PDX::PDXIndexConfig config{
+        .num_dimensions = static_cast<uint32_t>(d),
+        .distance_metric = PDX::DistanceMetric::L2SQ,
+        .seed = TestUtils::SEED,
+        .sampling_fraction = 1.0f,
+        .hierarchical_indexing = true,
+    };
+    auto shared_rotation =
+        MakeSharedRotation("pdx_saq2", config, data.train.data(), TestUtils::N_TRAIN);
+    PDX::ADSamplingPruner& pruner = *shared_rotation.pruner;
+    auto index = BuildOnPruner("pdx_saq2", config, pruner, shared_rotation.saq_model);
+    index->BuildIndex(data.train.data(), TestUtils::N_TRAIN);
+    index->SetNProbe(16);
+    const PDX::SAQModel& model =
+        dynamic_cast<PDX::PDXIndexSAQ&>(*index).GetSearcher().pdx_data.saq_model;
+    ASSERT_TRUE(model.HasUnstoredChunks());
+    EXPECT_EQ(model.chunk_record_offsets[model.num_stored_chunks], 2 * d / 8);
+
+    skmeans::SerialExecutor executor;
+    skmeans::VanillaAllocator allocator;
+    auto projected = PDX::SAQQuantizer::Fit(
+        data.train.data(), TestUtils::N_TRAIN, d, 2, TestUtils::SEED, executor, allocator, true
+    );
+    const auto width = model.num_stored_chunks * PDX::SAQ_CHUNK_SIZE;
+    ASSERT_EQ(projected.model.num_dimensions, width);
+    PDX::ADSamplingPruner projection(width, projected.rotation.get(), d);
+    std::stringstream rotation;
+    PDX::WriteRotation(rotation, projection);
+    PDX::StreamReader reader{rotation};
+    auto restored = PDX::ReadRotation(reader, allocator);
+    ASSERT_EQ(restored->num_dimensions, d);
+    ASSERT_EQ(restored->GetOutputDimensions(), width);
+    EXPECT_EQ(restored->GetMatrix(), projection.GetMatrix());
+
+    // The projected rows should have the same total variance as the fully rotated rows.
+    const Eigen::Map<const PDX::eigen_matrix_t> input(data.train.data(), TestUtils::N_TRAIN, d);
+    const PDX::eigen_matrix_t centered = input.rowwise() - input.colwise().mean();
+    const double energy = (centered * restored->GetMatrix()).cast<double>().squaredNorm();
+    const double full_energy = (centered * pruner.GetMatrix()).cast<double>().squaredNorm();
+    EXPECT_NEAR(energy / full_energy, 1.0, 1e-5);
+
+    // Without the query in the rows' rotation and a row source there is nothing to rank on
+    EXPECT_THROW(index->Search(data.queries.data(), TestUtils::KNN), std::logic_error);
+    LVQ8RowSource rows(data.train.data(), TestUtils::N_TRAIN, static_cast<uint32_t>(d));
+    index->SetRowSource(&rows);
+    EXPECT_THROW(index->Search(data.queries.data(), TestUtils::KNN), std::logic_error);
+
+    std::stringstream stream;
+    index->SaveToStream(stream);
+    SavedStreamClusterSource source(stream.str());
+    auto loaded = PDX::LoadPDXIndexFromStream(stream, pruner, &source);
+    source.Attach(*loaded, static_cast<size_t>(stream.tellg()));
+    loaded->SetNProbe(16);
+    loaded->SetRowSource(&rows);
+
+    auto saq4 = TestUtils::BuildIndex("pdx_saq4", data.train.data(), TestUtils::N_TRAIN, d);
+    saq4->SetNProbe(16);
+    const float saq4_recall = TestUtils::ComputeAverageRecall(
+        *saq4, data.queries.data(), TestUtils::N_QUERIES, d, TestUtils::KNN, gt
+    );
+    float recall = 0.0f;
+    for (size_t q = 0; q < TestUtils::N_QUERIES; ++q) {
+        const float* query = data.queries.data() + q * d;
+        const auto results = SearchWithFetchedRows(*index, query);
+        const auto paged_results = SearchWithFetchedRows(*loaded, query);
+        ASSERT_EQ(results.size(), paged_results.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            EXPECT_EQ(results[i].index, paged_results[i].index) << "query " << q;
+        }
+        recall += TestUtils::ComputeRecall(results, gt.indices[q], TestUtils::KNN);
+    }
+    recall /= static_cast<float>(TestUtils::N_QUERIES);
+    EXPECT_GE(recall, saq4_recall - 0.01f);
+    // Reached only with the last estimate's margin for its code error
+    EXPECT_GE(recall, 0.97f);
+    // Every row the prefix keeps is fetched, not the whole cluster
+    EXPECT_GT(rows.num_fetched.load(), 0u);
+    EXPECT_LT(rows.num_fetched.load(), 2 * TestUtils::N_QUERIES * TestUtils::N_TRAIN / 10);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Dimensions,
+    SAQStoredPrefixTest,
+    ::testing::Values(TestUtils::MAX_D, size_t{448})
+);
 
 TEST(RotationSerialization, UnknownKindThrows) {
     std::stringstream stream;

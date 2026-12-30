@@ -1568,7 +1568,8 @@ inline std::unique_ptr<IPDXIndex> LoadPDXIndexFromStream(
     config.Load(reader);
     config.centroid_quantization = GetCentroidQuantizationFromByte(type_byte);
     config.allocator = allocator;
-    if (config.num_dimensions != pruner.num_dimensions) {
+    if (config.num_dimensions !=
+        (type == PDXIndexType::PDX_FLAT ? pruner.num_dimensions : pruner.GetOutputDimensions())) {
         throw std::invalid_argument(
             "The pruner has " + std::to_string(pruner.num_dimensions) +
             " dimensions, the saved index " + std::to_string(config.num_dimensions)

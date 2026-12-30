@@ -7,6 +7,7 @@
 #include "pdx/indexes/ivf_core.hpp"
 #include "pdx/profiler.hpp"
 #include "pdx/pruners/adsampling.hpp"
+#include "pdx/quantizers/lvq.hpp"
 #include "pdx/quantizers/scalar.hpp"
 #include "pdx/utils.hpp"
 #include <algorithm>
@@ -89,6 +90,13 @@ class PDXearch {
     Pruner& pruner;
     index_t& pdx_data;
     IClusterSource* cluster_source = nullptr;
+    IRowSource* row_source = nullptr;
+
+    // With a row source, or an index that stores a prefix of its SAQ chunks, the rows that survive
+    // the stored chunks are ranked on the rows the row source fetches
+    bool RanksFetchedRows() const {
+        return row_source != nullptr || pdx_data.saq_model.HasUnstoredChunks();
+    }
 
     PDXearch(index_t& data_index, Pruner& pruner)
         : quantizer(data_index.num_dimensions), pruner(pruner), pdx_data(data_index) {}
@@ -686,6 +694,64 @@ class PDXearch {
         top_k_heap.PublishKthDistance(k);
     }
 
+    // An index that stores a prefix of its SAQ chunks: replaces the estimates of the n_survivors
+    // rows at pruning_positions with their distances on the rows the row source fetches, and drops
+    // the rows it no longer has. Returns the survivors left.
+    size_t FetchSurvivorDistances(
+        const uint32_t* vector_indices,
+        uint32_t* pruning_positions,
+        distance_t* pruning_distances,
+        size_t n_survivors,
+        const SAQQuery& saq_query
+    ) {
+        const LVQInt8Query* query = saq_query.GetFetchedRowsQuery();
+        if (query == nullptr || row_source == nullptr) {
+            throw std::logic_error(
+                "Ranking fetched rows needs a row source and SAQQuery::SetFetchedRowsQuery"
+            );
+        }
+        std::vector<uint32_t> row_ids(n_survivors);
+        for (size_t i = 0; i < n_survivors; ++i) {
+            row_ids[i] = vector_indices[pruning_positions[i]];
+        }
+        const uint32_t d = query->GetNumDimensions();
+        const LVQQuantizer<8> lvq(d);
+        // The int8 kernel reads whole chunks of codes
+        std::vector<uint8_t> padded_codes(
+            query->GetPaddedCodesSize() == d ? 0 : query->GetPaddedCodesSize()
+        );
+        // A row the source no longer holds keeps NaN
+        for (size_t i = 0; i < n_survivors; ++i) {
+            pruning_distances[i] = std::numeric_limits<distance_t>::quiet_NaN();
+        }
+        row_source->FetchRows(
+            row_ids.data(),
+            n_survivors,
+            [&](size_t i, LVQParams params, const uint8_t* codes) {
+                if (pdx_data.is_normalized && params.dequantized_squared_norm > 0) {
+                    const float factor = 1.0f / std::sqrt(params.dequantized_squared_norm);
+                    params.quantization_base *= factor;
+                    params.quantization_step *= factor;
+                    params.dequantized_squared_norm = 1.0f;
+                }
+                if (!padded_codes.empty()) {
+                    std::memcpy(padded_codes.data(), codes, d);
+                    codes = padded_codes.data();
+                }
+                pruning_distances[i] = lvq.ComputeL2SQWithInt8Query(*query, codes, params);
+            }
+        );
+        size_t n_fetched = 0;
+        for (size_t i = 0; i < n_survivors; ++i) {
+            if (!std::isnan(pruning_distances[i])) {
+                pruning_positions[n_fetched] = pruning_positions[i];
+                pruning_distances[n_fetched] = pruning_distances[i];
+                n_fetched++;
+            }
+        }
+        return n_fetched;
+    }
+
     // The SAQ scan of a cluster once the heap holds k: the head of every vector, then each tail
     // chunk for the survivors, kept below the k-th distance plus the chunk's margin
     void SAQPrune(
@@ -703,21 +769,25 @@ class PDXearch {
         TopKHeap& top_k_heap,
         const tombstones_t& tombstones,
         const uint8_t* selection_vector = nullptr,
-        uint32_t passing_tuples = 0
+        uint32_t passing_tuples = 0,
+        bool data_holds_unstored_chunks = true
     ) {
         if (n_vectors == 0) {
             return;
         }
         const SAQModel& model = pdx_data.saq_model;
+        // Of an index that stores a prefix of the chunks, a cluster in memory also holds the other
+        // chunks, before the factors.
+        const uint32_t stored_chunks = model.num_stored_chunks;
+        const uint32_t chunks_in_data =
+            data_holds_unstored_chunks ? model.num_chunks : stored_chunks;
         const float kth_distance = top_k_heap.kth_distance.load(std::memory_order_relaxed);
-        const auto chunk_threshold = [&](uint32_t chunk_idx) {
-            return chunk_idx + 1 == model.num_chunks ? kth_distance
-                                                     : kth_distance + chunk_margins[chunk_idx];
-        };
-        const auto* additive_factors =
-            reinterpret_cast<const float*>(data + buffer_stride * model.GetAdditiveFactorOffset());
-        const auto* rescales =
-            reinterpret_cast<const uint16_t*>(data + buffer_stride * model.GetRescalesOffset());
+        const auto* additive_factors = reinterpret_cast<const float*>(
+            data + buffer_stride * model.GetAdditiveFactorOffset(chunks_in_data)
+        );
+        const auto* rescales = reinterpret_cast<const uint16_t*>(
+            data + buffer_stride * model.GetRescalesOffset(chunks_in_data)
+        );
         const int8_t* query_codes = saq_query.GetCodesPtr();
         const float* dot_scales = saq_query.GetChunkDotScalesPtr();
         const float* dot_offsets = saq_query.GetChunkDotOffsetsPtr();
@@ -747,7 +817,7 @@ class PDXearch {
                 dot_scales[0],
                 dot_offsets[0],
                 rescales,
-                chunk_threshold(0),
+                kth_distance + chunk_margins[0],
                 pruning_positions,
                 pruning_distances,
                 pruning_rescales,
@@ -768,7 +838,7 @@ class PDXearch {
                 query_squared_distance,
                 rescales,
                 additive_factors,
-                chunk_threshold(0),
+                kth_distance + chunk_margins[0],
                 pruning_positions,
                 pruning_distances,
                 pruning_rescales,
@@ -786,14 +856,14 @@ class PDXearch {
                 rescales,
                 additive_factors,
                 selection_vector,
-                chunk_threshold(0),
+                kth_distance + chunk_margins[0],
                 pruning_positions,
                 pruning_distances,
                 pruning_rescales
             );
         }
         uint32_t segment_idx = model.chunk_segments[0];
-        for (uint32_t chunk_idx = 1; chunk_idx < model.num_chunks && n_survivors > 0; ++chunk_idx) {
+        for (uint32_t chunk_idx = 1; chunk_idx < stored_chunks && n_survivors > 0; ++chunk_idx) {
             const uint16_t* segment_rescales = nullptr;
             if (model.chunk_segments[chunk_idx] != segment_idx) {
                 segment_idx = model.chunk_segments[chunk_idx];
@@ -805,7 +875,7 @@ class PDXearch {
                 dot_scales[chunk_idx],
                 dot_offsets[chunk_idx],
                 segment_rescales,
-                chunk_threshold(chunk_idx),
+                kth_distance + chunk_margins[chunk_idx],
                 pruning_positions,
                 pruning_distances,
                 pruning_rescales,
@@ -815,25 +885,106 @@ class PDXearch {
         if (n_survivors == 0) {
             return;
         }
-        auto lock = top_k_heap.GetLock();
-        Heap& heap = top_k_heap.heap;
-        for (size_t survivor_idx = 0; survivor_idx < n_survivors; ++survivor_idx) {
-            const uint32_t position = pruning_positions[survivor_idx];
-            if (!tombstones.empty() && tombstones.count(position) != 0) {
-                continue;
-            }
-            const float distance = pruning_distances[survivor_idx];
-            if (heap.size() < k || distance < heap.top().distance) {
-                KNNCandidate embedding{};
-                embedding.distance = distance;
-                embedding.index = vector_indices[position];
-                if (heap.size() >= k) {
-                    heap.pop();
+        const auto merge_into_heap =
+            [&](const uint32_t* positions, const distance_t* distances, size_t count) {
+                auto lock = top_k_heap.GetLock();
+                Heap& heap = top_k_heap.heap;
+                for (size_t survivor_idx = 0; survivor_idx < count; ++survivor_idx) {
+                    const uint32_t position = positions[survivor_idx];
+                    if (!tombstones.empty() && tombstones.count(position) != 0) {
+                        continue;
+                    }
+                    const float distance = distances[survivor_idx];
+                    if (heap.size() < k || distance < heap.top().distance) {
+                        KNNCandidate embedding{};
+                        embedding.distance = distance;
+                        embedding.index = vector_indices[position];
+                        if (heap.size() >= k) {
+                            heap.pop();
+                        }
+                        heap.push(embedding);
+                    }
                 }
-                heap.push(embedding);
+                top_k_heap.PublishKthDistance(k);
+            };
+        if (RanksFetchedRows()) {
+            if (kth_distance == TopKHeap::NOT_FULL_KTH_DISTANCE) {
+                // Every row survived the +inf threshold: the k with the best estimates fill the
+                // heap, and the others are kept below its k-th distance plus the last stored
+                // chunk's margin
+                n_survivors =
+                    RemoveTombstoned(pruning_positions, pruning_distances, n_survivors, tombstones);
+                const size_t n_first = std::min<size_t>(k, n_survivors);
+                MoveSmallestFirst(pruning_positions, pruning_distances, n_survivors, n_first);
+                const size_t n_fetched = FetchSurvivorDistances(
+                    vector_indices, pruning_positions, pruning_distances, n_first, saq_query
+                );
+                merge_into_heap(pruning_positions, pruning_distances, n_fetched);
+                const float threshold = top_k_heap.kth_distance.load(std::memory_order_relaxed) +
+                                        chunk_margins[stored_chunks - 1];
+                size_t n_left = 0;
+                for (size_t i = n_first; i < n_survivors; ++i) {
+                    if (pruning_distances[i] < threshold) {
+                        pruning_positions[n_left] = pruning_positions[i];
+                        pruning_distances[n_left] = pruning_distances[i];
+                        n_left++;
+                    }
+                }
+                n_survivors = n_left;
+            }
+            n_survivors = FetchSurvivorDistances(
+                vector_indices, pruning_positions, pruning_distances, n_survivors, saq_query
+            );
+        }
+        merge_into_heap(pruning_positions, pruning_distances, n_survivors);
+    }
+
+    static size_t RemoveTombstoned(
+        uint32_t* positions,
+        distance_t* distances,
+        size_t count,
+        const tombstones_t& tombstones
+    ) {
+        if (tombstones.empty()) {
+            return count;
+        }
+        size_t n_live = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (tombstones.count(positions[i]) == 0) {
+                positions[n_live] = positions[i];
+                distances[n_live] = distances[i];
+                n_live++;
             }
         }
-        top_k_heap.PublishKthDistance(k);
+        return n_live;
+    }
+
+    // Moves the n_first smallest distances, with their positions, to the front
+    static void MoveSmallestFirst(
+        uint32_t* positions,
+        distance_t* distances,
+        size_t count,
+        size_t n_first
+    ) {
+        if (n_first == 0 || n_first >= count) {
+            return;
+        }
+        std::vector<uint32_t> order(count);
+        std::iota(order.begin(), order.end(), 0);
+        std::nth_element(
+            order.begin(),
+            order.begin() + static_cast<std::ptrdiff_t>(n_first),
+            order.end(),
+            [&](uint32_t a, uint32_t b) { return distances[a] < distances[b]; }
+        );
+        std::vector<uint32_t> sorted_positions(count);
+        std::vector<distance_t> sorted_distances(count);
+        for (size_t i = 0; i < count; ++i) {
+            sorted_positions[i] = positions[order[i]];
+            sorted_distances[i] = distances[order[i]];
+        }
+        std::copy(sorted_positions.begin(), sorted_positions.end(), positions);
+        std::copy(sorted_distances.begin(), sorted_distances.end(), distances);
     }
 
   public:
@@ -1030,10 +1181,12 @@ class PDXearch {
             if constexpr (Q == SAQ) {
                 // With few passing rows the first clusters take the pruning kernels too, at the
                 // +inf threshold of a heap that holds fewer than k
+                // (a search that ranks fetched rows merges no estimates into the heap)
                 const bool start_with_pruning_kernels =
-                    FILTERED && static_cast<float>(passing_tuples) <
-                                    SAQ_PRUNING_START_MAX_PASSING_FRACTION *
-                                        static_cast<float>(cluster.used_capacity);
+                    s.RanksFetchedRows() ||
+                    (FILTERED && static_cast<float>(passing_tuples) <
+                                     SAQ_PRUNING_START_MAX_PASSING_FRACTION *
+                                         static_cast<float>(cluster.used_capacity));
                 const float query_squared_distance = s.pdx_data.saq_codes_around_leaf_centroids
                                                          ? distances_to_centroids[cluster_id]
                                                          : saq_query->GetResidualSquaredNorm();
@@ -1071,7 +1224,8 @@ class PDXearch {
                         *top_k_heap,
                         cluster.tombstones,
                         selection_vector,
-                        passing_tuples
+                        passing_tuples,
+                        /*data_holds_unstored_chunks=*/cluster.data != nullptr
                     );
                 }
             } else {
@@ -1403,6 +1557,22 @@ class PDXearch {
                                           : 0.0f;
                 remaining_squared_norm +=
                     search_cursor.saq_query->GetChunkSquaredNormsPtr()[chunk_idx];
+            }
+            // Ranking fetched rows, the last stored estimate may exceed the k-th distance by one
+            // standard deviation of its code error, 2 <q, y - code>. Over a 64-dimension chunk
+            // coded in b bits that has variance 4 * SAQ_CODE_ERROR / 4^b * |q|^2 |y|^2 / 64, with
+            // the query standing in for the row
+            if (RanksFetchedRows()) {
+                float squared_error = 0.0f;
+                for (uint32_t chunk_idx = 0; chunk_idx < model.num_stored_chunks; ++chunk_idx) {
+                    const float scaled_squared_norm = std::ldexp(
+                        saq_query->GetChunkSquaredNormsPtr()[chunk_idx],
+                        -static_cast<int>(model.chunk_widths[chunk_idx])
+                    );
+                    squared_error += scaled_squared_norm * scaled_squared_norm;
+                }
+                search_cursor.saq_chunk_margins[model.num_stored_chunks - 1] +=
+                    2.0f * std::sqrt(SAQ_CODE_ERROR / SAQ_CHUNK_SIZE * squared_error);
             }
         } else {
             search_cursor.prepared_query = search_cursor.query.get();

@@ -60,6 +60,24 @@ index.delete(row_id_to_delete)
 
 Check our [examples](./examples/) for fully working examples in Python and our [benchmarks](./benchmarks) for fully working examples in C++. We support Flat (`float32`) and Quantized (`8-bit`, or SAQ at 3 or 4 bits per dimension) indexes, as well as the most common distance metrics. `IndexPDXIVFSAQ(bits=3)` is our smallest index, about 2.4× smaller than 8-bit. We recommend you always normalize your vectors when using SAQ.
 
+### Standalone LVQ8 records in C++
+
+`LVQ8Codec` encodes a vector of N floats into `LVQRecord::GetRecordSize(N)` bytes. Each record stores
+three native-endian floats (base, step and squared norm) followed by N codes. The codec applies a
+fixed Walsh-Hadamard rotation for multiples of 32 from 64 through 65,536 dimensions. `Decode` reverses
+it. For repeated comparisons, rotate the query once with `Rotate` and keep that buffer alive for
+`LVQFloatQuery`. Use `ComputeL2SQ` for squared distances or the quantizer's `ComputeDot` for dot products.
+
+### Two-bit SAQ in C++
+
+For applications that keep the vectors separately, SAQ can prune with two bits per dimension and rank the survivors on LVQ8 rows fetched through `IRowSource`. The code budget rounds up to whole 64-dimensional chunks. For 768 dimensions the first 192 PCA components get 4 bits each, the next 384 get 2 bits and the last 192 get none. Up to 128 dimensions every component gets 4 bits.
+
+When fitting a shared rotation, pass `project_prefix = true` to `SAQQuantizer::Fit` to compute only the coded components. The fit scales the projection to preserve total sample variance. Use the model width for IVF and the input width for final ranking. The default rotation remains square.
+
+### Reusing k-means in C++
+
+When writing transformed rows in cluster order, keep `SortedClusters(groups, allocator)` from the `ComputeKMeans` result. Pass its address as the fourth argument to `PDXIndex::BuildIndex` with the same projection, cluster count and row order. PDX reconstructs membership from the lengths and uses the saved centroids. The caller verifies the input rows and keeps the allocator alive for the lifetime of the saved clusters.
+
 ## Installation
 
 ### Prerequisites

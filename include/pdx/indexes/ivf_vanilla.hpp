@@ -66,6 +66,9 @@ class IPDXIndex : public skmeans::ExecutorHolder, public skmeans::AllocatorHolde
     }
     virtual uint64_t GetPagedDataSizeInBytes() const { return 0; }
     virtual bool HasCodesAroundLeafCentroids() const { return false; }
+    // Where the searches of an SAQ index that stores a prefix of its chunks fetch the rows that
+    // survive it (not owned)
+    virtual void SetRowSource(IRowSource* /*row_source*/) {}
     virtual uint32_t GetNumDimensions() const = 0;
     virtual uint32_t GetNumClusters() const = 0;
     virtual size_t GetNumEmbeddings() const = 0;
@@ -343,7 +346,7 @@ class PDXIndex : public IPDXIndex {
         : PDXIndex(config, external_pruner) {
         static_assert(Q == SAQ, "Only SAQ indexes take an SAQ model");
         if (external_pruner.GetRotationKind() != RotationKind::DENSE ||
-            external_pruner.num_dimensions != config.num_dimensions ||
+            external_pruner.GetOutputDimensions() != config.num_dimensions ||
             saq_model.num_dimensions != config.num_dimensions) {
             throw std::invalid_argument(
                 "PDXIndex: an SAQ index needs the fit's dense rotation and a model of its "
@@ -441,6 +444,8 @@ class PDXIndex : public IPDXIndex {
             return false;
         }
     }
+
+    void SetRowSource(IRowSource* row_source) override { searcher->row_source = row_source; }
 
     std::vector<PDX::KNNCandidate> Search(const float* query_embedding, size_t knn) const override {
         return searcher->Search(query_embedding, knn);
@@ -683,9 +688,13 @@ class PDXIndex : public IPDXIndex {
     void BuildIndex(
         const size_t* const row_ids,
         const float* const embeddings,
-        const size_t num_embeddings
+        const size_t num_embeddings,
+        const SortedClusters* sorted_clusters = nullptr
     ) {
         PDX_PROFILE_SCOPE("BuildIndex");
+        if (sorted_clusters && !config.is_data_transformed) {
+            throw std::invalid_argument("Sorted clusters require transformed input");
+        }
         config.ValidateNumEmbeddings(num_embeddings);
         skmeans::ParallelSection parallel_section(GetExecutor());
         const IVFUtils ivf_utils(GetExecutor(), &GetAllocator());
@@ -793,7 +802,8 @@ class PDXIndex : public IPDXIndex {
             config.kmeans_iters,
             config.hierarchical_indexing,
             // SuperKMeans' pruning needs a random rotation, and SAQ's starts with a PCA
-            /*use_superkmeans_pruning=*/Q != PDX::SAQ
+            /*use_superkmeans_pruning=*/Q != PDX::SAQ,
+            sorted_clusters
         );
         if (config.max_cluster_size > 0) {
             ivf_utils.SplitClustersAboveMaxClusterSize(

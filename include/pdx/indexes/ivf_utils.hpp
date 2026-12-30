@@ -42,6 +42,7 @@ struct PDXIndexConfig {
     bool expect_appends = true; // false: built clusters get one free slot (not serialized)
     CentroidQuantization centroid_quantization = CentroidQuantization::F32;
     ClusterStorageOrder cluster_storage_order = ClusterStorageOrder::NEAREST_CENTROID_CHAIN;
+    // A stored prefix needs SetRowSource for final ranking.
     uint32_t saq_bits_per_dimension = 3;
     float saq_pruning_significance = 0.01f;
     bool saq_codes_around_leaf_centroids = false;
@@ -125,11 +126,11 @@ struct PDXIndexConfig {
             );
         }
         ValidateMaxClusterSize(max_cluster_size);
-        if (saq_bits_per_dimension < SAQ_MIN_BITS_PER_DIMENSION ||
+        if (saq_bits_per_dimension < SAQ_MIN_PREFIX_BITS_PER_DIMENSION ||
             saq_bits_per_dimension > SAQ_MAX_BITS_PER_DIMENSION) {
             throw std::invalid_argument(
                 "saq_bits_per_dimension must be between " +
-                std::to_string(SAQ_MIN_BITS_PER_DIMENSION) + " and " +
+                std::to_string(SAQ_MIN_PREFIX_BITS_PER_DIMENSION) + " and " +
                 std::to_string(SAQ_MAX_BITS_PER_DIMENSION) + ", got " +
                 std::to_string(saq_bits_per_dimension)
             );
@@ -166,9 +167,12 @@ inline void WriteStreamHeader(
 }
 
 // The rotation of the file format (Save(path) / Restore(path)): its kind, its dimensions, then the
-// dense matrix (d × d floats) or the FHT rotator's packed signs.
+// dense matrix (input × output floats) or the FHT rotator's packed signs.
 inline void WriteRotation(std::ostream& out, const ADSamplingPruner& pruner) {
-    WriteValue(out, static_cast<uint8_t>(pruner.GetRotationKind()));
+    const bool projected = pruner.GetOutputDimensions() != pruner.num_dimensions;
+    WriteValue(
+        out, static_cast<uint8_t>(projected ? RotationKind::PROJECTION : pruner.GetRotationKind())
+    );
     WriteValue(out, pruner.num_dimensions);
     if (pruner.GetRotationKind() == RotationKind::FHT) {
         const auto& signs = pruner.GetPackedSigns();
@@ -176,6 +180,9 @@ inline void WriteRotation(std::ostream& out, const ADSamplingPruner& pruner) {
             reinterpret_cast<const char*>(signs.data()), static_cast<std::streamsize>(signs.size())
         );
     } else {
+        if (projected) {
+            WriteValue(out, pruner.GetOutputDimensions());
+        }
         const auto& matrix = pruner.GetMatrix();
         out.write(
             reinterpret_cast<const char*>(matrix.data()),
@@ -189,12 +196,18 @@ std::unique_ptr<ADSamplingPruner> ReadRotation(Reader& reader, MemoryAllocator& 
     const auto kind = static_cast<RotationKind>(ReadValue<uint8_t>(reader));
     const auto num_dimensions = ReadValue<uint32_t>(reader);
     switch (kind) {
+    case RotationKind::PROJECTION:
     case RotationKind::DENSE: {
-        const size_t num_values = static_cast<size_t>(num_dimensions) * num_dimensions;
+        const auto output_dimensions =
+            kind == RotationKind::PROJECTION ? ReadValue<uint32_t>(reader) : num_dimensions;
+        if (!output_dimensions || output_dimensions > num_dimensions) {
+            throw std::runtime_error("Invalid projection dimensions");
+        }
+        const size_t num_values = static_cast<size_t>(num_dimensions) * output_dimensions;
         auto values = skmeans::AllocateBuffer<float>(allocator, num_values);
         reader.Read(values.get(), sizeof(float) * num_values);
         return std::make_unique<ADSamplingPruner>(
-            num_dimensions, values.get(), num_dimensions, &allocator
+            output_dimensions, values.get(), num_dimensions, &allocator
         );
     }
     case RotationKind::FHT: {
@@ -586,7 +599,8 @@ class IVFUtils : public skmeans::AllocatorHolder {
         const float sampling_fraction = 0.0f,
         const uint32_t kmeans_iters = 8,
         const bool hierarchical_indexing = true,
-        const bool use_superkmeans_pruning = true
+        const bool use_superkmeans_pruning = true,
+        const SortedClusters* sorted_clusters = nullptr
     ) const {
         PDX_PROFILE_SCOPE("ComputeKMeans");
         assert(num_embeddings >= 1);
@@ -594,6 +608,28 @@ class IVFUtils : public skmeans::AllocatorHolder {
         assert(num_clusters >= 1);
 
         auto result = KMeansResult(num_clusters);
+        if (sorted_clusters) {
+            const auto& centers = sorted_clusters->centroids;
+            const auto& lengths = sorted_clusters->lengths;
+            const auto size = static_cast<size_t>(num_clusters) * num_dimensions;
+            if (!centers || !lengths || centers.get_deleter().Size() != size ||
+                lengths.get_deleter().Size() != num_clusters ||
+                std::accumulate(lengths.get(), lengths.get() + num_clusters, uint64_t(0)) !=
+                    num_embeddings) {
+                throw std::invalid_argument(
+                    "Sorted clusters do not match the input dimensions or row count"
+                );
+            }
+            result.centroids.assign(centers.get(), centers.get() + size);
+            size_t offset = 0;
+            for (size_t i = 0; i < num_clusters; i++) {
+                auto& rows = result.assignments[i];
+                rows.resize(lengths[i]);
+                std::iota(rows.begin(), rows.end(), offset);
+                offset += rows.size();
+            }
+            return result;
+        }
 
         if (num_clusters == 1) {
             result.centroids = std::vector<float>(embeddings, embeddings + num_dimensions);
@@ -987,9 +1023,9 @@ class IVFUtils : public skmeans::AllocatorHolder {
         const SAQModel& model = index.saq_model;
         const uint32_t d = index.num_dimensions;
         const uint32_t num_chunks = model.num_chunks;
-        // A single chunk prunes at the k-th distance itself: there is no cutoff to calibrate
+        index.saq_chunk_epsilons[num_chunks - 1] = 0.0f;
+        // A single chunk has no cutoff before the last to calibrate
         if (num_chunks == 1) {
-            index.saq_chunk_epsilons[0] = 0.0f;
             return;
         }
         const float missing_ratio = std::numeric_limits<float>::quiet_NaN();
@@ -1098,11 +1134,12 @@ class IVFUtils : public skmeans::AllocatorHolder {
                         encoded.get()
                     );
                     quantizer.DecodeEmbedding(encoded.get(), model, decoded.get());
-                    for (uint32_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+                    for (uint32_t chunk_idx = 1; chunk_idx < num_chunks; ++chunk_idx) {
                         const uint32_t first_dimension = chunk_idx * SAQ_CHUNK_SIZE;
                         const uint32_t last_dimension =
                             std::min(first_dimension + SAQ_CHUNK_SIZE, d);
                         float dot = 0.0f;
+                        PDX_VECTORIZE_LOOP
                         for (uint32_t j = first_dimension; j < last_dimension; ++j) {
                             dot += query_residual[j] * (decoded[j] - model.rotated_mean[j]);
                         }
@@ -1132,8 +1169,6 @@ class IVFUtils : public skmeans::AllocatorHolder {
             significance,
             index.saq_chunk_epsilons.get()
         );
-        // The last chunk prunes at the k-th distance itself
-        index.saq_chunk_epsilons[num_chunks - 1] = 0.0f;
     }
 
     // eps_k for each of num_cutoffs chunks, from ratios[k * num_pairs + pair], NaN where missing. A

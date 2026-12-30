@@ -6,6 +6,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include "pdx/indexes/cluster.hpp"
@@ -75,6 +76,41 @@ class SAQQuantizerTest : public ::testing::Test {
 // segments tile the dimensions in 64-dimension cuts, the stored codes fit the budget, and from
 // SAQ_PDX_U8_HEAD_MIN_DIMENSIONS the head chunk is its own 8-bit segment.
 TEST_F(SAQQuantizerTest, PlanFitsTheBudget) {
+    // Two-bit plans depend only on the chunk count, even for a partial chunk or zero variance.
+    const std::vector<std::pair<uint32_t, std::string>> plans = {
+        {64, "4"},
+        {65, "44"},
+        {192, "42"},
+        {256, "422"},
+        {257, "442"},
+        {320, "442"},
+        {384, "4422"},
+        {512, "442222"},
+        {768, "444222222"}
+    };
+    for (const auto& [d, widths] : plans) {
+        SCOPED_TRACE(d);
+        const std::vector<float> row(d);
+        const auto fit = PDX::SAQQuantizer::Fit(
+            row.data(), 1, d, 2, TestUtils::SEED, *executor, allocator, true
+        );
+        const auto& model = fit.model;
+        ASSERT_EQ(model.num_dimensions, std::min<size_t>(d, widths.size() * PDX::SAQ_CHUNK_SIZE));
+        ASSERT_EQ(model.num_stored_chunks, widths.size());
+        for (size_t i = 0; i < widths.size(); ++i) {
+            EXPECT_EQ(model.chunk_widths[i], static_cast<uint32_t>(widths[i] - '0'));
+        }
+        // 2 bits per dimension, but 4 below 3 chunks
+        const size_t num_chunks = (d + 63) / 64;
+        EXPECT_EQ(
+            model.chunk_record_offsets[model.num_stored_chunks],
+            num_chunks * (num_chunks < 3 ? 32 : 16)
+        );
+        EXPECT_TRUE(
+            Eigen::Map<const PDX::eigen_matrix_t>(fit.rotation.get(), d, model.num_dimensions)
+                .allFinite()
+        );
+    }
     for (const uint32_t d : {T2_HEAD_D, D, U8_HEAD_D}) {
         for (const uint32_t bits_per_dimension : {3u, 4u}) {
             SCOPED_TRACE(std::to_string(d) + " dimensions, " + std::to_string(bits_per_dimension));
@@ -735,8 +771,7 @@ TEST(SAQPruningBoundTest, OneCutoffTakesTheOddPseudoQueriesQuantile) {
     EXPECT_EQ(epsilon_without_even, epsilon);
 }
 
-// One chunk leaves no cutoff to calibrate, two leave one: both keep the recall of a bound that
-// barely prunes
+// A single chunk has no calibrated cutoff. Two chunks have one.
 TEST(SAQPruningBoundTest, OneAndTwoChunkIndexesKeepRecall) {
     for (const size_t d : {size_t{PDX::SAQ_CHUNK_SIZE}, size_t{2} * PDX::SAQ_CHUNK_SIZE}) {
         const auto data = TestUtils::LoadTestData(d);
